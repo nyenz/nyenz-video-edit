@@ -195,6 +195,7 @@ class ItemBuilder:
         parts = pre + list(sh.get("tone") or []) + parts      # Tone, Low / High cut, Clean, Dynamics
         A, B = sh["a"], sh["b"]
         fin, fout = float(sh.get("fin") or 0), float(sh.get("fout") or 0)
+        fin, fout = (fin if fin >= 0.001 else 0.0), (fout if fout >= 0.001 else 0.0)   # a fade shorter than 1 ms would divide by 0.000
         if sh.get("rev"):                      # played backwards: it starts at the end of its source part
             if fin:
                 parts.append(f"volume='clip(({B:.3f}-t-{a:.3f})/{fin:.3f},0,1)':eval=frame:enable='between(t,{B - fin - a:.3f},{B - a:.3f})'")
@@ -334,7 +335,10 @@ class ItemBuilder:
             return f"{pts[0][col]:.5f}"
         terms = []
         for q0, q1 in zip(pts, pts[1:]):
-            dt = max(1e-6, q1[0] - q0[0])
+            t0, t1 = round(q0[0], 4), round(q1[0], 4)
+            if t1 - t0 < 0.00005:                    # shorter than written precision: 'divide by 0' would make NaN
+                continue
+            dt = t1 - t0
             terms.append(f"gte({tau},{q0[0]:.4f})*lt({tau},{q1[0]:.4f})*({q0[col]:.5f}+({q1[col] - q0[col]:.5f})*({tau}-{q0[0]:.4f})/{dt:.4f})")
         terms.append(f"lt({tau},{pts[0][0]:.4f})*{pts[0][col]:.5f}")
         terms.append(f"gte({tau},{pts[-1][0]:.4f})*{pts[-1][col]:.5f}")
@@ -710,7 +714,7 @@ def drawtext_filter(t: TextOverlay, out_w: int, out_h: int, fps: Fraction, g0: i
     if t.shadow:
         sh = max(1, int(round(3 * scale)))
         parts += [f"shadowx={sh}", f"shadowy={sh}", "shadowcolor=0x000000@0.6"]
-    if t.fade > 0:
+    if t.fade >= 0.001:
         d = t.fade
         parts.append(f"alpha='if(lt(t,{a + d:.4f}),(t-{a:.4f})/{d:.4f},if(gt(t,{b - d:.4f}),({b:.4f}-t)/{d:.4f},1))'")
     parts.append(f"enable='between(t,{a:.4f},{b:.4f})'")

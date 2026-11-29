@@ -223,9 +223,11 @@ def filters(points: Sequence[Sequence[float]], a: float, b: float, offset: float
         chunk = pts[k: k + per + 1]
         terms = []
         for (t0, g0), (t1, g1) in zip(chunk, chunk[1:]):
-            if t1 - t0 < 1e-6:
+            # times are written with 3 decimals: a piece shorter than that would be written as 'divide by 0.000', and
+            # 0 x infinity is 'not a number' in FFmpeg, which silenced the whole song (1.40.5). A jump that quick is a step.
+            u0, u1 = round(t0 - offset, 3), round(t1 - offset, 3)
+            if u1 - u0 < 0.0005:
                 continue
-            u0, u1 = t0 - offset, t1 - offset
             terms.append(f"gte(t,{u0:.3f})*lt(t,{u1:.3f})*({g0:.2f}+({g1 - g0:.2f})*(t-{u0:.3f})/{u1 - u0:.3f})")
         if terms and any(abs(g) > 0.01 for _, g in chunk):
             lo, hi = chunk[0][0] - offset, chunk[-1][0] - offset
