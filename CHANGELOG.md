@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.40.5 — the missing song, found
+* **Fixed: a song was silent in previews and exports** (but played in the app) when two of its volume changes (going
+  down under voices, parts, levelling) were less than half a millisecond apart. The volume formula then divided by
+  zero, which made the whole song silent. Such tiny steps are now taken as a plain step. The same guard is on part
+  fades, sound fades, text fades and tracking paths.
+
 ## 1.40.4
 * **Songs are mixed from a clean copy**: each song is first turned into a plain lossless sound file (no cover picture,
   no tags, one sample rate), so songs from the internet that are not what their name says (an .mp3 that is really AAC

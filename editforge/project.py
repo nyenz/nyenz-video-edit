@@ -909,6 +909,7 @@ def music_shape(t: Dict[str, Any], total: float, cache: Optional[str]) -> str:
         if not q.get("mute"):
             chain += [f"{x}:enable='between(t,{a:.3f},{b:.3f})'" for x in tone_filters(q, timeline=True)]
         fin, fout = float(q.get("fin") or 0), float(q.get("fout") or 0)
+        fin, fout = (fin if fin >= 0.001 else 0.0), (fout if fout >= 0.001 else 0.0)   # shorter than 1 ms: would divide by 0.000
         if fin:
             chain.append(f"volume='clip((t-{a:.3f})/{fin:.3f},0,1)':eval=frame:enable='between(t,{a:.3f},{a + fin:.3f})'")
         if fout:
