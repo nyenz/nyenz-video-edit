@@ -54,6 +54,9 @@ def samples_at(frame: int, fps: Fraction, sr: int) -> int:
     return (frame * sr * fps.denominator * 2 + fps.numerator) // (2 * fps.numerator)
 
 
+FRAME_CUT = True          # scale up only the visible part of a big framed picture (tests turn it off to compare)
+
+
 def even(v: float) -> int:
     v = int(round(v))
     return max(2, v - v % 2)
@@ -172,9 +175,20 @@ class ItemBuilder:
         args = ["-threads", str(max(1, dec_threads)), "-ss", f"{a:.6f}", "-t", f"{length + extra:.6f}", "-i", src]
         if self.mix:
             sa = max(0.0, a - float(self.mix["start"]))          # the layer files begin where the split began
+            pre = self.stem_pre(it)
             for name in self.layers:
-                args += ["-threads", "1", "-ss", f"{sa:.6f}", "-t", f"{length + extra:.6f}", "-i", self.mix["files"][name]]
+                args += ["-threads", "1", "-ss", f"{sa - pre:.6f}", "-t", f"{length + extra + pre:.6f}", "-i", self.mix["files"][name]]
         return args
+
+    STEM_PRE = 2.0
+
+    def stem_pre(self, it: Item) -> float:
+        """How much earlier than needed the layer files are opened. FFmpeg can not jump into the last half second of a
+        FLAC file (it gives no sound at all there), so it starts up to 2 s before and the extra is cut off in the graph
+        (1.40.6: the end of a split video was silent, or the export stopped)."""
+        a, _ = self.source_window(it)
+        sa = max(0.0, a - float(self.mix["start"]))
+        return min(self.STEM_PRE, sa)
 
     def _shape(self, g: "Graph", cur: str, seg: Any, name: str, it: Any) -> str:
         """Even out and fades of one source of this item's sound (see Segment.shape). Times inside are source time."""
@@ -226,7 +240,9 @@ class ItemBuilder:
             if own and name in own:
                 gain *= float(own[name])
             loud = loud or gain > 1.0
-            lab = g.add(f"{base + 1 + j}:a:0", f"aformat=sample_fmts=fltp:sample_rates={self.sr}:channel_layouts=stereo,volume={gain:.5f}", "sx")
+            pre = self.stem_pre(it) if it is not None else 0.0
+            cut = f"atrim=start={pre:.6f},asetpts=PTS-STARTPTS," if pre > 0 else ""
+            lab = g.add(f"{base + 1 + j}:a:0", f"{cut}aformat=sample_fmts=fltp:sample_rates={self.sr}:channel_layouts=stereo,volume={gain:.5f}", "sx")
             labels.append(self._shape(g, lab, seg, name, it))
         if len(labels) == 1:
             cur = labels[0]
@@ -368,14 +384,23 @@ class ItemBuilder:
         g.add_raw(f"[{a}]{back},format=yuv420p[{bg}]")
         k = min(W / cw, H / ch) * float(fr.get("scale", 1.0))
         fw, fh = max(2, even(cw * k)), max(2, even(ch * k))
-        front = f"scale={fw}:{fh}:flags=lanczos"
         rot = float(fr.get("rotate", 0.0))
+        dx, dy = float(fr.get("x", 0.0)) * W / 2, float(fr.get("y", 0.0)) * H / 2
+        dx0, dy0 = dx, dy
+        track = (place or {}).get("track") if isinstance((place or {}).get("track"), dict) else None
+        cut = None if (track or not FRAME_CUT) else self._visible_part(cw, ch, k, fw, fh, W, H, dx, dy, rot)
+        if cut:
+            # Only the part of the picture that can be seen on the canvas is scaled up (a picture made 4x bigger on a 4K
+            # canvas was a 11620x6536 picture per frame: out of memory, 1.40.6). Its centre moves with what was cut off.
+            sx, sy, sw, sh, ddx, ddy = cut
+            front = f"crop={sw}:{sh}:{sx}:{sy},scale={max(2, even(sw * k))}:{max(2, even(sh * k))}:flags=lanczos"
+            dx, dy = dx + ddx, dy + ddy
+        else:
+            front = f"scale={fw}:{fh}:flags=lanczos"
         if abs(rot) > 0.01:
             front += f",format=rgba,rotate={math.radians(rot):.6f}:ow=rotw({math.radians(rot):.6f}):oh=roth({math.radians(rot):.6f}):c=0x00000000"
         g.add_raw(f"[{b}]{front}[{fg}]")
-        dx, dy = float(fr.get("x", 0.0)) * W / 2, float(fr.get("y", 0.0)) * H / 2
         ox, oy = f"{dx:.1f}", f"{dy:.1f}"
-        track = (place or {}).get("track") if isinstance((place or {}).get("track"), dict) else None
         if track and it is not None and len(track.get("path") or []) >= 2:
             # Track: the picture moves with the tracked thing. While the picture is wider (taller) than the canvas it never
             # moves so far that its edge comes into view.
@@ -397,13 +422,48 @@ class ItemBuilder:
         g.add_raw(f"[{bg}]split=2[{bg1}][{bg2}]")
         sharp, alpha, cut, res = g.label("ks"), g.label("km"), g.label("kc"), g.label("kr")
         g.add_raw(f"[{bg1}][{fg}]overlay=x='(W-w)/2+{ox}':y='(H-h)/2+{oy}':format=auto,format=yuva420p[{sharp}]")
-        pcx, pcy = W / 2 + dx, H / 2 + dy
+        pcx, pcy = W / 2 + dx0, H / 2 + dy0
         rect = {"l": pcx - fw / 2, "r": pcx + fw / 2, "t": pcy - fh / 2, "b": pcy + fh / 2, "W": W, "H": H,
                 "rot": rot if abs(rot) > 0.01 else 0.0, "cx": pcx, "cy": pcy, "hw": fw / 2, "hh": fh / 2}
         g.add_raw(f"{self.mask_source(fr['mask'], W, H, n, rect, edge_r)}[{alpha}]")
         g.add_raw(f"[{sharp}][{alpha}]alphamerge[{cut}]")
         g.add_raw(f"[{bg2}][{cut}]overlay=0:0:format=auto,format=yuv420p[{res}]")
         return res, Dims(W, H)
+
+    @staticmethod
+    def _visible_part(cw: int, ch: int, k: float, fw: int, fh: int, W: int, H: int, dx: float, dy: float, rot: float):
+        """When the picture is much bigger than the canvas: the part of the source picture that can be seen, as
+        (x, y, w, h) in source pixels, and how far the centre of that part is from the picture's centre on the canvas
+        (dx, dy). None when cutting would save little."""
+        if fw * fh < 1.3 * W * H:
+            return None
+        th = math.radians(rot)
+        c, s_ = math.cos(th), math.sin(th)
+        pcx, pcy = W / 2 + dx, H / 2 + dy
+        us, vs = [], []
+        for X, Y in ((0, 0), (W, 0), (0, H), (W, H)):
+            px_, py_ = X - pcx, Y - pcy
+            # FFmpeg 'rotate' turns clockwise on screen: a picture point p shows at R(th) p, so the canvas point P
+            # comes from R(-th) P in the unturned picture
+            us.append(px_ * c + py_ * s_)
+            vs.append(-px_ * s_ + py_ * c)
+        m = 6.0 * k + 4.0                                       # a little more, so the edge of the cut is never seen
+        u0, u1 = max(-fw / 2, min(us) - m), min(fw / 2, max(us) + m)
+        v0, v1 = max(-fh / 2, min(vs) - m), min(fh / 2, max(vs) + m)
+        if u1 <= u0 or v1 <= v0:
+            return None
+        sx0 = max(0, int(math.floor((u0 + fw / 2) / k)) // 2 * 2)
+        sy0 = max(0, int(math.floor((v0 + fh / 2) / k)) // 2 * 2)
+        sx1 = min(cw, int(math.ceil((u1 + fw / 2) / k)))
+        sy1 = min(ch, int(math.ceil((v1 + fh / 2) / k)))
+        sw, sh = even(max(2, sx1 - sx0)), even(max(2, sy1 - sy0))
+        sw, sh = min(sw, cw - sx0 - (cw - sx0) % 2), min(sh, ch - sy0 - (ch - sy0) % 2)
+        if sw < 2 or sh < 2 or (sw * k) * (sh * k) > 0.8 * fw * fh:
+            return None
+        # centre of the cut part, relative to the picture's centre, before and after turning
+        du = (sx0 + sw / 2) * k - fw / 2
+        dv = (sy0 + sh / 2) * k - fh / 2
+        return sx0, sy0, sw, sh, du * c - dv * s_, du * s_ + dv * c
 
     def mask_source(self, m: Dict[str, Any], W: int, H: int, n: int, rect: Optional[Dict[str, Any]] = None, edge_r: float = 0.0) -> str:
         """A grey picture (white = the sharp picture shows) drawn ONCE and repeated for ``n`` frames.
@@ -651,6 +711,10 @@ class ItemBuilder:
         seg = it.seg
         silent = (in_label is None) or seg.mute or seg.kind == "freeze" or not self.media.has_audio
         if silent:
+            if in_label is not None and not re.fullmatch(r"\d+:a(:\d+)?", in_label):
+                # the sound was already built (the split layers mixed, shaped ...) but this piece is muted: it must still
+                # go somewhere, or FFmpeg stops with "unconnected output" (a muted piece of a split video failed, 1.40.6)
+                g.add_raw(f"[{in_label}]anullsink")
             src = g.label("as")
             g.add_raw(f"anullsrc=r={self.sr}:cl={self.layout}[{src}]")
             cur = g.add(src, f"atrim=end_sample={samples},asetpts=PTS-STARTPTS", "az")
@@ -668,7 +732,9 @@ class ItemBuilder:
                 cur = g.add(cur, f"asetrate={self.sr * sp:.3f},aresample={self.sr}", "ar")
         if seg.reverse:
             cur = g.add(cur, "areverse", "ar")
-        cur = g.add(cur, f"apad,atrim=end_sample={samples},asetpts=PTS-STARTPTS", "az")
+        # count the time from the samples (an item whose sound ran out early gets padding without timestamps, and
+        # 'PTS-STARTPTS' of those stopped the join with "Invalid data")
+        cur = g.add(cur, f"apad,atrim=end_sample={samples},asetpts=N/SR/TB", "az")
         return cur
 
 

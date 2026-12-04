@@ -196,11 +196,21 @@ class _Reader:
     """Reads the sound of a time range as 44.1 kHz stereo floats, piece by piece."""
 
     def __init__(self, source: str, start: float, duration: float):
-        args = [get_tools().ffmpeg, "-v", "error", "-nostdin", "-ss", f"{start:.6f}", "-t", f"{duration:.6f}", "-i", source,
+        # FFmpeg can not jump into the last half second of a FLAC file (a split layer): it gives nothing. So it starts up
+        # to 2 s earlier and that extra is read and dropped first.
+        pre = min(2.0, max(0.0, start))
+        args = [get_tools().ffmpeg, "-v", "error", "-nostdin", "-ss", f"{start - pre:.6f}", "-t", f"{duration + pre:.6f}", "-i", source,
                 "-vn", "-map", "0:a:0", "-ac", "2", "-ar", str(SAMPLE_RATE), "-f", "f32le", "-"]
         self.proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=_NO_WINDOW)
+        self._skip = int(round(pre * SAMPLE_RATE)) * 2 * 4
 
     def read(self, samples: int) -> bytes:
+        while self._skip > 0:
+            part = self.proc.stdout.read(min(self._skip, 1 << 20))
+            if not part:
+                self._skip = 0
+                break
+            self._skip -= len(part)
         want = samples * 2 * 4
         data = b""
         while len(data) < want:

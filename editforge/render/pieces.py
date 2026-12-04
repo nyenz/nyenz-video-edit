@@ -72,6 +72,23 @@ class BuiltCommand:
     outputs: List[Tuple[str, str]] = field(default_factory=list)  # (part name, final name)
 
 
+_TS_NULL = bytes([0x47, 0x1F, 0xFF, 0x10]) + b"\xff" * 184      # an MPEG-TS filler packet (players skip it)
+TS_MIN_PACKETS = 64
+
+
+def pad_tiny_ts(path: str) -> None:
+    """A piece of a few nearly black frames is only a handful of TS packets, and FFmpeg then took it for another format
+    when the pieces were joined ("0:v:0 matches no streams": the export stopped, 1.40.6). Filler packets at the end make
+    it long enough to be known for what it is; they change nothing in the picture."""
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return
+    if size % 188 == 0 and size < TS_MIN_PACKETS * 188:
+        with open(path, "ab") as fh:
+            fh.write(_TS_NULL * (TS_MIN_PACKETS - size // 188))
+
+
 def build_pieces(tl: Timeline, batch_inputs: int) -> List[PieceJob]:
     """Cut the timeline into pieces that tile it exactly."""
     pieces: List[PieceJob] = []
@@ -85,13 +102,21 @@ def build_pieces(tl: Timeline, batch_inputs: int) -> List[PieceJob]:
         pieces.append(PieceJob(len(pieces), "clips", list(run), g0, g1))
         run.clear()
 
+    # 'reverse' keeps every frame of what it turns round in memory: a long reversed piece in 4K needed gigabytes and the
+    # export stopped with "out of memory" (1.40.6). Reversed parts are made in short steps instead (each one read from
+    # its own place, turned round, and put one after the other), about 250 MB of picture at a time.
+    w, h = max(16, int(tl.output.width or 1920)), max(16, int(tl.output.height or 1080))
+    rev_step = max(6, min(int(float(tl.fps) * 4), int(250e6 / (w * h * 1.5))))
     segs = tl.segments
     for i, seg in enumerate(segs):
         body = seg.frames - seg.head - seg.tail
         if body > 0:
-            run.append(Item(seg, seg.head, body, seg.out_start + seg.head))
-            if len(run) >= batch_inputs:
-                flush()
+            step = rev_step if seg.reverse else body
+            for u in range(0, body, step):
+                n = min(step, body - u)
+                run.append(Item(seg, seg.head + u, n, seg.out_start + seg.head + u))
+                if len(run) >= batch_inputs:
+                    flush()
         if seg.join_out is not None:
             flush()
             nxt = segs[i + 1]
@@ -250,11 +275,19 @@ def _piece_overlays(g: Graph, cur: str, job: PieceJob, ctx: RenderContext, args:
     if a.fade_video and (a.fade_in > 0 or a.fade_out > 0):
         f = float(F)
         total_s = tl.total_frames / f
-        col = "black" if a.fade_color == "black" else "white"
-        if a.fade_in > 0 and job.g0 < a.fade_in * f:
-            cur = g.add(cur, f"fade=t=in:st={-job.g0 / f:.5f}:d={a.fade_in:.4f}:color={col}", "fi")
-        if a.fade_out > 0 and job.g1 > (total_s - a.fade_out) * f:
-            cur = g.add(cur, f"fade=t=out:st={total_s - a.fade_out - job.g0 / f:.5f}:d={a.fade_out:.4f}:color={col}", "fo")
+        # The fade is worked out from the time in the whole video (this piece starts at g0), so a piece that starts in
+        # the middle of a fade carries on from where the one before it stopped. (FFmpeg's 'fade' can not start before
+        # the piece: a negative start stopped the export, 1.40.6.) 'eq' scales the picture towards black or white.
+        g0 = job.g0 / f
+        terms = []
+        if a.fade_in >= 0.001 and job.g0 < a.fade_in * f:
+            terms.append(f"clip((t+{g0:.5f})/{a.fade_in:.4f},0,1)")
+        if a.fade_out >= 0.001 and job.g1 > (total_s - a.fade_out) * f:
+            terms.append(f"clip(({total_s:.5f}-t-{g0:.5f})/{a.fade_out:.4f},0,1)")
+        if terms:
+            k = "*".join(terms)
+            sign = "-" if a.fade_color == "black" else ""
+            cur = g.add(cur, f"eq=contrast='{k}':brightness='{sign}0.5*(1-{k})':saturation='{k}':eval=frame", "fd")
     return g.add(cur, "format=yuv420p", "vo")
 
 

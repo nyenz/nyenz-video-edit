@@ -1214,3 +1214,7 @@ svg.vline .vl-dot:hover { r: 6; fill: var(--amber); }
 .ex-sound-v { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right; color: var(--ink); font-size: 12.5px; }
 .ex-sound .hint.warn { color: var(--amber); margin: 2px 0 0; }
 .job .facts.songs { color: var(--muted); }
+/* Windows never taller than the screen: what does not fit scrolls inside (menus open on top, so nothing is cut off) */
+.dialog { max-height: calc(100vh - 32px); overflow-y: auto; overscroll-behavior: contain; }
+.dialog:has(.keys) { width: min(760px, calc(100vw - 32px)); }
+@media (min-width: 720px) { .keys { grid-template-columns: 1fr 1fr; column-gap: 26px; } }
