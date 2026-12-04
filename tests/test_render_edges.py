@@ -148,3 +148,30 @@ def test_a_big_framed_picture_looks_the_same_when_only_its_visible_part_is_scale
     for t in (0.1, 0.6):
         fa, fb = frame(a["output_path"], t, "192x108"), frame(b["output_path"], t, "192x108")
         assert np.abs(fa - fb).mean() < 4, (t, np.abs(fa - fb).mean())
+
+
+@pytest.mark.parametrize("rot", [0, 90, -30])
+def test_a_tracked_big_picture_looks_the_same_when_only_its_visible_part_is_scaled(web, film, monkeypatch, rot):
+    from editforge.render import filters as F
+    c, state = web
+    path = [[round(t * 0.1, 2), round(0.4 * np.sin(t * 0.3), 4), round(0.3 * np.cos(t * 0.2), 4)] for t in range(60)]
+    pieces = [{"start": 1.0, "end": 3.0, "place": {"x": 0.1, "y": -0.1, "scale": 3.0, "rotate": rot,
+                                                   "track": {"path": path, "found": 1, "axes": "xy"}}}]
+    st = {"shape": "vertical", "export_size": "1080"}
+    monkeypatch.setattr(F, "FRAME_CUT", False)
+    a = export(c, film, st, pieces=pieces, preview=False)
+    monkeypatch.setattr(F, "FRAME_CUT", True)
+    b = export(c, film, dict(st, quality="high"), pieces=pieces, preview=False)
+    assert a["status"] == "done" and b["status"] == "done", (a, b)
+    for t in (0.1, 0.9, 1.7):
+        fa, fb = frame(a["output_path"], t, "108x192"), frame(b["output_path"], t, "108x192")
+        assert np.abs(fa - fb).mean() < 4, (t, np.abs(fa - fb).mean())
+
+
+def test_a_gif_with_a_speed_ramp_and_a_freeze_has_its_planned_length(web, film):
+    c, state = web
+    script = "speed_ramp 1 to 3 from 1 to 4\nfreeze at=5 duration=1\n"
+    st, j = c.json("POST", "/api/jobs", {"script": script, "input": film["fid"], "options": {"preset": "gif"}})
+    assert st == 201, j
+    job = c.wait_jobs([j["id"]], 300)[0]
+    assert job["status"] == "done", job                          # "The length is ... but the plan said ..." before

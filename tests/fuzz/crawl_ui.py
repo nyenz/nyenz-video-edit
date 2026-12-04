@@ -256,9 +256,12 @@ def main():
                 # right-click menus on the timeline rows
                 for row in ("#laneV .clipb", "#laneM .mrow", ".lane-item.music", "#laneT .txt", ".lane-head"):
                     def right(page, row=row):
+                        page.wait_for_timeout(600)
                         loc = page.locator(row).first
                         if loc.count():
+                            loc.scroll_into_view_if_needed()
                             loc.click(button="right")
+                            page.wait_for_timeout(300)
                     cr.crawl(url, ready, f"{name} right-click {row}", 80, right=right, scope=".menu.ctx")
         br.close()
     print(f"FINDINGS {len(cr.findings)} -> {out}")

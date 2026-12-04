@@ -250,8 +250,11 @@ def gif_commands(tl: Timeline) -> Tuple[List[str], List[str]]:
     """Two passes for a good animated GIF: make a palette, then use it (memory stays flat)."""
     p1 = ["-y", "-f", "concat", "-safe", "0", "-i", "vlist.txt", "-vf", f"palettegen=max_colors={tl.output.gif_colors}:stats_mode=diff",
           "-frames:v", "1", "-update", "1", "palette.png"]
+    # Every frame gets its own even place in time: a GIF takes each frame's length from the time stamps, and after
+    # speed changes those were uneven, so a GIF came out shorter than planned (1.40.6)
+    even_t = f"setpts=N/({tl.fps.numerator}/{tl.fps.denominator}*TB)"
     p2 = ["-y", "-f", "concat", "-safe", "0", "-i", "vlist.txt", "-i", "palette.png", "-lavfi",
-          "paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle", "-loop", "0", "-f", "gif", "final.gif.part"]
+          f"[0:v]{even_t}[e];[e][1:v]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle", "-loop", "0", "-f", "gif", "final.gif.part"]
     return p1, p2
 
 

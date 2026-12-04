@@ -805,6 +805,7 @@ function ctxMenu(items, x, y) {
   closeCtx();
   const list = items.filter(Boolean);
   if (!list.length) return null;
+  const origin = document.elementFromPoint(x, y);          // what was right-clicked (or the button the menu hangs from)
   const m = el("div", { class: "menu ctx", role: "menu" });
   const rows = [];
   let sub = null;
@@ -857,14 +858,16 @@ function ctxMenu(items, x, y) {
   };
   const outside = (e) => { if (!m.contains(e.target) && !(m._sub && m._sub.contains(e.target))) closeCtx(); };
   const away = () => closeCtx();
+  // only a scroll that moves what was clicked closes the menu: a list still gliding to a chosen row elsewhere must not
+  const scrolled = (e) => { const t = e.target; if (!t || t === document || t === document.documentElement || t === document.body || !origin || (t.contains && t.contains(origin))) closeCtx(); };
   setTimeout(() => { document.addEventListener("mousedown", outside, true); document.addEventListener("contextmenu", outside, true); }, 0);
   document.addEventListener("keydown", key, true);
-  window.addEventListener("blur", away); window.addEventListener("resize", away); document.addEventListener("scroll", away, true);
+  window.addEventListener("blur", away); window.addEventListener("resize", away); document.addEventListener("scroll", scrolled, true);
   Ctx.m = m;
   Ctx.off = () => {
     document.removeEventListener("mousedown", outside, true); document.removeEventListener("contextmenu", outside, true);
     document.removeEventListener("keydown", key, true);
-    window.removeEventListener("blur", away); window.removeEventListener("resize", away); document.removeEventListener("scroll", away, true);
+    window.removeEventListener("blur", away); window.removeEventListener("resize", away); document.removeEventListener("scroll", scrolled, true);
   };
   return m;
 }

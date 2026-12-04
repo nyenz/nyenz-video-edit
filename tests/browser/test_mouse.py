@@ -238,3 +238,21 @@ def test_a_click_on_the_picture_chooses_the_clip_playing_there(live, page, movie
     page.click("#frame", modifiers=["Control"])
     assert page.inner_text("#clipHead") == "2 clips chosen"
     assert page.errors == []
+
+
+def test_a_menu_stays_open_while_another_list_glides(live, page, movie_id):
+    """1.40.6: a right-click just after choosing clips sometimes showed no menu: the clip list was still gliding to the
+    chosen row, and any scroll anywhere closed the menu. Now only a scroll that moves what was clicked closes it."""
+    open_clips(live, page, movie_id)
+    for a in (10, 40, 70, 100, 130, 160):
+        drag_mark(page, a, a + 10); page.click("#addNew")
+    y = y_of(page, "#laneC")
+    page.mouse.click(x_of(page, 45), y, button="right")
+    page.wait_for_selector(".menu.ctx", state="visible")
+    page.evaluate("() => { const l = document.querySelector('#clips'); let n = l; while (n && n.scrollHeight <= n.clientHeight) n = n.parentElement; (n || l).scrollTop += 40; (n || l).dispatchEvent(new Event('scroll')); }")
+    page.wait_for_timeout(150)
+    assert page.is_visible(".menu.ctx")                     # the list moved, not the timeline: still open
+    page.evaluate("() => { const s = document.getElementById('tlScroll'); s.dispatchEvent(new Event('scroll')); }")
+    page.wait_for_timeout(150)
+    assert not page.is_visible(".menu.ctx")                 # the timeline moved: closed
+    assert page.errors == []

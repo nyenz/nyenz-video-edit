@@ -149,6 +149,7 @@ class VoiceEngine:
         opts.intra_op_num_threads = threads or max(1, (os.cpu_count() or 2) - 1)
         opts.inter_op_num_threads = 1
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        opts.enable_mem_pattern = False             # memory patterns kept GBs for good after a split (an 8 GB PC ran out)
         self.session = ort.InferenceSession(str(path), opts, providers=["CPUExecutionProvider"])
         self.input = self.session.get_inputs()[0].name
 

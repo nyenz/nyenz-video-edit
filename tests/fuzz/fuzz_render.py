@@ -653,7 +653,7 @@ def main() -> int:
     ap.add_argument("--report", default=None)
     ap.add_argument("--mode", default="project", choices=["project", "clips", "quick", "combine", "script", "all"])
     a = ap.parse_args()
-    work = Path(a.work)
+    work = Path(a.work).resolve()
     home = work / "home"
     os.environ["EDITFORGE_HOME"] = str(home)
     import shutil

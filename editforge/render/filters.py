@@ -388,20 +388,9 @@ class ItemBuilder:
         dx, dy = float(fr.get("x", 0.0)) * W / 2, float(fr.get("y", 0.0)) * H / 2
         dx0, dy0 = dx, dy
         track = (place or {}).get("track") if isinstance((place or {}).get("track"), dict) else None
-        cut = None if (track or not FRAME_CUT) else self._visible_part(cw, ch, k, fw, fh, W, H, dx, dy, rot)
-        if cut:
-            # Only the part of the picture that can be seen on the canvas is scaled up (a picture made 4x bigger on a 4K
-            # canvas was a 11620x6536 picture per frame: out of memory, 1.40.6). Its centre moves with what was cut off.
-            sx, sy, sw, sh, ddx, ddy = cut
-            front = f"crop={sw}:{sh}:{sx}:{sy},scale={max(2, even(sw * k))}:{max(2, even(sh * k))}:flags=lanczos"
-            dx, dy = dx + ddx, dy + ddy
-        else:
-            front = f"scale={fw}:{fh}:flags=lanczos"
-        if abs(rot) > 0.01:
-            front += f",format=rgba,rotate={math.radians(rot):.6f}:ow=rotw({math.radians(rot):.6f}):oh=roth({math.radians(rot):.6f}):c=0x00000000"
-        g.add_raw(f"[{b}]{front}[{fg}]")
         ox, oy = f"{dx:.1f}", f"{dy:.1f}"
-        if track and it is not None and len(track.get("path") or []) >= 2:
+        moving = bool(track and it is not None and len(track.get("path") or []) >= 2)
+        if moving:
             # Track: the picture moves with the tracked thing. While the picture is wider (taller) than the canvas it never
             # moves so far that its edge comes into view.
             limx, limy = max(0.0, (fw - W) / 2.0), max(0.0, (fh - H) / 2.0)
@@ -410,6 +399,20 @@ class ItemBuilder:
             if track.get("axes") == "xy":
                 ey = f"({dy:.1f}+{H / 2:.1f}*{self._track_expr(track, 2, it)})"
                 oy = f"clip({ey},{-limy:.1f},{limy:.1f})" if limy > 0 else ey
+        cut = None
+        if FRAME_CUT:
+            cut = self._moving_part(cw, ch, k, fw, fh, W, H, ox, oy, rot) if moving else self._visible_part(cw, ch, k, fw, fh, W, H, dx, dy, rot)
+        if cut:
+            # Only the part of the picture that can be seen on the canvas is scaled up (a picture made 4x bigger on a 4K
+            # canvas was a 11620x6536 picture per frame: out of memory, 1.40.6). Its centre moves with what was cut off.
+            sx, sy, sw, sh, ddx, ddy = cut
+            front = f"crop={sw}:{sh}:x='{sx}':y='{sy}',scale={max(2, even(sw * k))}:{max(2, even(sh * k))}:flags=lanczos"
+            ox, oy = f"({ox})+({ddx})", f"({oy})+({ddy})"
+        else:
+            front = f"scale={fw}:{fh}:flags=lanczos"
+        if abs(rot) > 0.01:
+            front += f",format=rgba,rotate={math.radians(rot):.6f}:ow=rotw({math.radians(rot):.6f}):oh=roth({math.radians(rot):.6f}):c=0x00000000"
+        g.add_raw(f"[{b}]{front}[{fg}]")
         mask = (fr.get("mask") or {}).get("shape", "none")
         edge = float(fr.get("edge", 0.0) or 0.0)
         edge_r = edge / 100.0 * min(W, H) * 0.16                  # soft edges of the picture itself (into the layer below)
@@ -463,7 +466,32 @@ class ItemBuilder:
         # centre of the cut part, relative to the picture's centre, before and after turning
         du = (sx0 + sw / 2) * k - fw / 2
         dv = (sy0 + sh / 2) * k - fh / 2
-        return sx0, sy0, sw, sh, du * c - dv * s_, du * s_ + dv * c
+        return sx0, sy0, sw, sh, f"{du * c - dv * s_:.1f}", f"{du * s_ + dv * c:.1f}"
+
+    @staticmethod
+    def _moving_part(cw: int, ch: int, k: float, fw: int, fh: int, W: int, H: int, ox: str, oy: str, rot: float):
+        """Like _visible_part, for a picture that moves (Track): a window of fixed size that follows the movement, as
+        crop x / y expressions of t, and the shift of its centre as overlay expressions."""
+        if fw * fh < 1.3 * W * H:
+            return None
+        th = math.radians(rot)
+        c, s_ = math.cos(th), math.sin(th)
+        m = 6.0 * k + 4.0
+        hu = W / 2 * abs(c) + H / 2 * abs(s_) + m           # half the size of the canvas, turned into the picture
+        hv = W / 2 * abs(s_) + H / 2 * abs(c) + m
+        sw = min(cw - cw % 2, even(math.ceil(2 * hu / k) + 4))
+        sh = min(ch - ch % 2, even(math.ceil(2 * hv / k) + 4))
+        if sw < 2 or sh < 2 or (sw * k) * (sh * k) > 0.8 * fw * fh:
+            return None
+        # the canvas centre seen from the picture centre, turned back: (-ox, -oy) by R(-th); in source pixels from the corner
+        uc = f"((-({ox}))*{c:.6f}+(-({oy}))*{s_:.6f})"
+        vc = f"(-(-({ox}))*{s_:.6f}+(-({oy}))*{c:.6f})"
+        # whole even pixels (the picture's colour is stored per 2 x 2 pixels): the shift below then matches the cut exactly
+        sx = f"2*floor(clip(({uc}+{fw / 2:.1f})/{k:.6f}-{sw / 2:.1f},0,{cw - sw})/2)"
+        sy = f"2*floor(clip(({vc}+{fh / 2:.1f})/{k:.6f}-{sh / 2:.1f},0,{ch - sh})/2)"
+        du = f"(({sx})+{sw / 2:.1f})*{k:.6f}-{fw / 2:.1f}"
+        dv = f"(({sy})+{sh / 2:.1f})*{k:.6f}-{fh / 2:.1f}"
+        return sx, sy, sw, sh, f"({du})*{c:.6f}-({dv})*{s_:.6f}", f"({du})*{s_:.6f}+({dv})*{c:.6f}"
 
     def mask_source(self, m: Dict[str, Any], W: int, H: int, n: int, rect: Optional[Dict[str, Any]] = None, edge_r: float = 0.0) -> str:
         """A grey picture (white = the sharp picture shows) drawn ONCE and repeated for ``n`` frames.

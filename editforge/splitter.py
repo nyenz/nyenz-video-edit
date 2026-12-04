@@ -165,6 +165,7 @@ class Engine:
         opts.intra_op_num_threads = threads or _threads()
         opts.inter_op_num_threads = 1
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        opts.enable_mem_pattern = False             # memory patterns kept GBs for good after a split (an 8 GB PC ran out)
         self.session = ort.InferenceSession(str(path), opts, providers=["CPUExecutionProvider"])
         self.input = self.session.get_inputs()[0].name
 
@@ -595,6 +596,8 @@ class Splitter:
         except Exception as exc:  # noqa: BLE001 - never let the thread die silently
             self._discard(out_dir)
             self._set(state="failed", error="The sound could not be split: " + str(exc)[:200])
+        finally:
+            self._engine = None          # let the model's working memory go (it is loaded again in a second next time)
 
     @staticmethod
     def _discard(out_dir: Path) -> None:

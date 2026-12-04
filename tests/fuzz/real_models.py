@@ -58,6 +58,8 @@ def make_film(path: Path, dur=20):
 
 
 def main():
+    import faulthandler, signal
+    faulthandler.register(signal.SIGUSR1, all_threads=True)
     work = ROOT.parent / "work" / "real"
     shutil.rmtree(work, ignore_errors=True)
     home = work / "home"
@@ -163,8 +165,8 @@ def main():
     # Separate again (pull out), every choice, real voice model and real three-way model
     c.json("PUT", f"/api/projects/{proj['id']}", dict(base, settings={"mix_split": split}, pieces=[{"start": 0, "end": 20}]))
     for layer, what in (("effects", "voices"), ("music", "voices"), ("music", "effects"), ("voices", "music"), ("effects", "music")):
-        for quality in ("fast", "balanced", "best"):
-            for strength in ("gentle", "strong"):
+        for quality in ("fast", "balanced", "thorough"):
+            for strength in ("gentle", "aggressive"):
                 t0 = time.time()
                 st, r = c.json("POST", f"/api/projects/{proj['id']}/resplit", {"layer": layer, "pull": what, "ranges": [[2, 6], [18.7, 20]],
                                                                                "quality": quality, "strength": strength})

@@ -158,3 +158,19 @@ def test_clean_up_list_and_grouped_exports(live, page, movie_id):
     page.evaluate("() => Exports.show()")
     page.wait_for_selector("#exportsDrawer")
     assert page.errors == []
+
+
+def test_late_scene_news_keeps_what_you_chose(live, page, movie_id):
+    """1.40.6: when the page opened after the scenes were in, the late "scenes are in" step cleared what was chosen
+    (a Ctrl + click made just after opening was lost)."""
+    pid = new_edit(live, movie_id, "Late scenes")
+    live.call("POST", f"/api/projects/{pid}/scenes", {})
+    page.goto(f"{live.base}/edit?p={pid}"); wait_ready(page)
+    page.wait_for_function("() => sceneList().length === 9", timeout=60000)
+    page.locator("#laneV .clipb").nth(1).click()
+    page.locator("#laneV .clipb").nth(3).click(modifiers=["Control"])
+    assert page.evaluate("() => chosenScenes().size") == 2
+    page.evaluate("async () => { await takeScenes({ scenes: 9 }); }")
+    assert page.evaluate("() => chosenScenes().size") == 2
+    assert page.evaluate("() => sceneList().length") == 9
+    assert page.errors == []
