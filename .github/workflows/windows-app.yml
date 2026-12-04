@@ -60,6 +60,15 @@ jobs:
           Get-Content pytest.txt | Select-String -Pattern "^[A-Za-z]:\\.*:\d+: " | Select-Object -First 9 | ForEach-Object { Write-Output "::warning title=where::$($_.Line)" }
           exit $code
 
+      - name: Render many random projects with the app's own FFmpeg (setting fuzzer)
+        timeout-minutes: 30
+        shell: pwsh
+        run: |
+          python tests/fuzz/fuzz_render.py --mode all --n 35 --seed 1 --work fuzzwork 2>&1 | Tee-Object -FilePath fuzz.txt
+          $code = $LASTEXITCODE
+          Get-Content fuzz.txt | Select-String -Pattern "^\[|^      " | Where-Object { $_.Line -notmatch ": ok \(" } | Select-Object -First 12 | ForEach-Object { Write-Output "::error title=fuzz::$($_.Line)" }
+          exit $code
+
       - name: Build NyenzEdit.exe
         run: |
           python tools/make_version_info.py

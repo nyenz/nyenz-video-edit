@@ -3896,11 +3896,12 @@ async function takeScenes(t) {
     const done = r.project.task_done || {};
     const before = snapshot();
     const old = done.before ? JSON.stringify(Object.assign(JSON.parse(before), { pieces: done.before })) : before;
-    S.proj.pieces = r.project.pieces.map(fixPiece); S.proj.rule = r.project.rule;
+    // when the page opened after the scenes were in, they are on the timeline already: keep what is chosen and where you are
+    const same = JSON.stringify(r.project.pieces.map(fixPiece)) === JSON.stringify(S.proj.pieces);
+    if (!same) { S.proj.pieces = r.project.pieces.map(fixPiece); S.proj.rule = r.project.rule; S.sel.clear(); S.t = 0; }
     S.undo.push(old); S.redo = [];
-    S.sel.clear(); S.t = 0;
     await api("/api/projects/" + S.id + "/task-seen", { method: "POST", json: {} });
-    refreshAll(); fitZoom();
+    refreshAll(); if (!same) fitZoom();
     secNote(t.scenes + (t.scenes === 1 ? " scene" : " scenes") + " separated. Each cut is at the end of a scene. Click a scene to choose it (Ctrl + click for more). Undo brings the old cut back.");
   } catch (e) { secNote(errText(e), true); }
 }

@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.40.6 — deep test round
+Found by a new tester that renders thousands of random projects (every setting, odd values on purpose) and checks every
+file, a crawler that clicks every button, tab and menu, and a run with the real sound models. Fixed:
+* **Fade in / fade out of the whole video stopped the export** when the fade was longer than the first piece or than the
+  video. The fade now carries on smoothly across pieces.
+* **A muted piece in a video with split sound (Voices / Music / Effects) stopped the export** ("unconnected output").
+* **The last half second of split sound was silent** (FFmpeg can not jump into the end of a FLAC file), and a piece
+  there could stop the export ("Invalid data"). Fixed for exports, the level checks and Separate again.
+* **Out of memory** in 4K: long reversed pieces are made in short steps; a picture made much bigger in Frame (also while
+  Tracking) only scales up the part that can be seen; a piece that still runs out of memory is made again on its own.
+* **A few nearly black frames as a piece stopped the export** ("matches no streams").
+* **A GIF with a speed ramp or a freeze came out shorter than planned** (its frames are now timed evenly).
+* **Sound splitting could use about 6 GB of memory** (a Best split, then Separate again) and an 8 GB PC ran out. The
+  sound models now give their memory back after every split: at most about 2 GB now.
+* **A right-click menu sometimes did not open** when a list elsewhere was still gliding to the row you chose.
+* **Scenes that arrived just after the Edit page opened cleared what you had chosen.**
+* **A click after Show in folder, Try again and similar could fail** (the app left a request half read).
+* **The Keys window (Clips page) was taller than a laptop screen**; every window now fits and scrolls inside.
+* Windows build checks now also render 35 random projects with the app's own FFmpeg.
+
 ## 1.40.5 — the missing song, found
 * **Fixed: a song was silent in previews and exports** (but played in the app) when two of its volume changes (going
   down under voices, parts, levelling) were less than half a millisecond apart. The volume formula then divided by

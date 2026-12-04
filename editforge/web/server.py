@@ -26,7 +26,7 @@ import uuid
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..api import plan_text, prepare, read_script, validate_script
 from ..core.cache import atomic_write_json, home_dir
@@ -375,9 +375,10 @@ class AppState:
         out = []
         for a, b in ranges[:2000]:
             sa, ln = max(0.0, float(a) - info["start"]), max(0.02, float(b) - float(a))
-            raw = subprocess.run([get_tools().ffmpeg, "-nostdin", "-v", "error", "-ss", f"{sa:.3f}", "-t", f"{ln:.3f}", "-i", info["files"][layer],
+            pre = min(2.0, sa)          # FLAC: a jump into its last half second gives nothing, so start earlier and drop that
+            raw = subprocess.run([get_tools().ffmpeg, "-nostdin", "-v", "error", "-ss", f"{sa - pre:.3f}", "-t", f"{ln + pre:.3f}", "-i", info["files"][layer],
                                   "-ac", "1", "-ar", "8000", "-f", "s16le", "-"], capture_output=True, check=False).stdout
-            x = np.frombuffer(raw[: len(raw) // 2 * 2], dtype="<i2").astype(np.float64) / 32768.0
+            x = np.frombuffer(raw[: len(raw) // 2 * 2], dtype="<i2").astype(np.float64)[int(round(pre * 8000)):] / 32768.0
             if not len(x):
                 out.append({"rms": -120.0, "peak": 0.0})
                 continue
@@ -1971,6 +1972,29 @@ class Handler(BaseHTTPRequestHandler):
                 return None
         return query
 
+    def _with_body(self, handler: Callable[[], None]) -> None:
+        """Run a handler and make sure the request's body is read to the end afterwards. A body left unread (a route
+        that needs no data, or an error answered early) stayed in the connection and the next request on it was read
+        as garbage ("{}GET /api/jobs" -> 501), so a click after 'Show in folder' failed (1.40.6)."""
+        try:
+            self._unread = max(0, int(self.headers.get("Content-Length") or 0))
+        except ValueError:
+            self._unread = 0
+            self.close_connection = True
+        try:
+            handler()
+        finally:
+            left = getattr(self, "_unread", 0)
+            if left > 0:
+                if left <= MAX_JSON:
+                    try:
+                        self.rfile.read(left)
+                    except OSError:
+                        self.close_connection = True
+                else:
+                    self.close_connection = True      # too much to read for nothing: close this connection instead
+            self._unread = 0
+
     def _read_json(self, allow_list: bool = False) -> Optional[Any]:
         if "application/json" not in (self.headers.get("Content-Type") or ""):
             self._error(415, "Expected JSON.")
@@ -1983,6 +2007,7 @@ class Handler(BaseHTTPRequestHandler):
             self._error(413, "That request is too large.")
             return None
         raw = self.rfile.read(length) if length else b"{}"
+        self._unread = 0
         try:
             data = json.loads(raw.decode("utf-8") or "{}")
         except (ValueError, UnicodeDecodeError):
@@ -2209,6 +2234,9 @@ class Handler(BaseHTTPRequestHandler):
             self._fail(exc)
 
     def do_POST(self) -> None:
+        self._with_body(self._do_POST)
+
+    def _do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         try:
@@ -2441,6 +2469,9 @@ class Handler(BaseHTTPRequestHandler):
             self._fail(exc)
 
     def do_PUT(self) -> None:
+        self._with_body(self._do_PUT)
+
+    def _do_PUT(self) -> None:
         path = urllib.parse.urlparse(self.path).path
         try:
             if self._guard() is None:
@@ -2473,6 +2504,9 @@ class Handler(BaseHTTPRequestHandler):
             self._fail(exc)
 
     def do_DELETE(self) -> None:
+        self._with_body(self._do_DELETE)
+
+    def _do_DELETE(self) -> None:
         path = urllib.parse.urlparse(self.path).path
         try:
             if self._guard() is None:
@@ -2946,6 +2980,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise EditForgeError("The upload stopped before it finished.", "Try uploading the file again.")
                     fh.write(chunk)
                     remaining -= len(chunk)
+                    self._unread = remaining
             os.replace(part, dest)
             if dest.suffix.lower() in SUBTITLE_EXTS:            # a subtitle file for captions, not a video
                 if length > MAX_SUBTITLE_BYTES:

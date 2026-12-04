@@ -165,6 +165,7 @@ class Engine:
         opts.intra_op_num_threads = threads or _threads()
         opts.inter_op_num_threads = 1
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        opts.enable_mem_pattern = False             # memory patterns kept GBs for good after a split (an 8 GB PC ran out)
         self.session = ort.InferenceSession(str(path), opts, providers=["CPUExecutionProvider"])
         self.input = self.session.get_inputs()[0].name
 
@@ -196,11 +197,21 @@ class _Reader:
     """Reads the sound of a time range as 44.1 kHz stereo floats, piece by piece."""
 
     def __init__(self, source: str, start: float, duration: float):
-        args = [get_tools().ffmpeg, "-v", "error", "-nostdin", "-ss", f"{start:.6f}", "-t", f"{duration:.6f}", "-i", source,
+        # FFmpeg can not jump into the last half second of a FLAC file (a split layer): it gives nothing. So it starts up
+        # to 2 s earlier and that extra is read and dropped first.
+        pre = min(2.0, max(0.0, start))
+        args = [get_tools().ffmpeg, "-v", "error", "-nostdin", "-ss", f"{start - pre:.6f}", "-t", f"{duration + pre:.6f}", "-i", source,
                 "-vn", "-map", "0:a:0", "-ac", "2", "-ar", str(SAMPLE_RATE), "-f", "f32le", "-"]
         self.proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=_NO_WINDOW)
+        self._skip = int(round(pre * SAMPLE_RATE)) * 2 * 4
 
     def read(self, samples: int) -> bytes:
+        while self._skip > 0:
+            part = self.proc.stdout.read(min(self._skip, 1 << 20))
+            if not part:
+                self._skip = 0
+                break
+            self._skip -= len(part)
         want = samples * 2 * 4
         data = b""
         while len(data) < want:
@@ -585,6 +596,8 @@ class Splitter:
         except Exception as exc:  # noqa: BLE001 - never let the thread die silently
             self._discard(out_dir)
             self._set(state="failed", error="The sound could not be split: " + str(exc)[:200])
+        finally:
+            self._engine = None          # let the model's working memory go (it is loaded again in a second next time)
 
     @staticmethod
     def _discard(out_dir: Path) -> None:

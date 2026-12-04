@@ -26,7 +26,7 @@ from ..version import __version__
 from . import assemble as asm
 from .encoders import SOFTWARE, choose_encoder
 from .filters import Item, samples_at
-from .pieces import (BuiltCommand, PieceJob, RenderContext, assign_names, build_copy_audio_command, build_copy_command,
+from .pieces import (BuiltCommand, pad_tiny_ts, PieceJob, RenderContext, assign_names, build_copy_audio_command, build_copy_command,
                      build_piece_command, build_pieces)
 from .verify import VerifyReport, verify_output
 
@@ -83,6 +83,11 @@ class RenderResult:
         d = dict(self.__dict__)
         d["verify"] = self.verify.to_dict() if self.verify else None
         return d
+
+
+def _out_of_memory(exc: BaseException) -> bool:
+    text = (str(getattr(exc, "message", "")) + " " + str(exc)).lower()
+    return "out of memory" in text
 
 
 def workdir_root(opts_root: Optional[str] = None) -> Path:
@@ -334,6 +339,7 @@ class Renderer:
         self.emit("pieces", sum(self._piece_frames.values()) / self._total_piece_frames, "Making the video pieces", reused, len(jobs))
         self.log(f"Making {len(todo)} piece(s) with {res.workers} worker(s), up to {res.batch_inputs} segment(s) per piece.")
         failure: List[BaseException] = []
+        alone: List[PieceJob] = []
         with ThreadPoolExecutor(max_workers=max(1, res.workers)) as pool:
             futures: Dict[Future, PieceJob] = {pool.submit(self._run_piece, j, ctx, wd): j for j in todo}
             pending = set(futures)
@@ -343,13 +349,23 @@ class Renderer:
                     self.stop.set()
                 for f in done:
                     exc = f.exception()
-                    if exc is not None:
+                    if exc is not None and _out_of_memory(exc) and not self.stop.is_set():
+                        alone.append(futures[f])       # made again later, alone (others running took the memory)
+                    elif exc is not None:
                         failure.append(exc)
                         self.stop.set()
                     else:
                         with self._lock:
                             self._pieces_done += 1
                 self._emit_pieces()
+        # Pieces that ran out of memory while others ran at the same time are made once more, one at a time, with all the
+        # memory to themselves (1.40.6: a big zoom or blur in 4K stopped the whole export on a smaller computer).
+        for job in ([] if failure else alone):
+            self.log(f"Piece {job.index + 1} needed more memory: making it again on its own.")
+            self._run_piece(job, ctx, wd)
+            with self._lock:
+                self._pieces_done += 1
+            self._emit_pieces()
         if failure:
             cancelled = [e for e in failure if isinstance(e, Cancelled)]
             others = [e for e in failure if not isinstance(e, Cancelled)]
@@ -398,6 +414,8 @@ class Renderer:
                 exc.details = (exc.details or "") + f"\n[piece {job.index + 1} of {self._pieces_total}, {job.kind}]"
                 raise
         for part, final in built.outputs:
+            if final.endswith(".ts"):
+                pad_tiny_ts(str(wd / part))
             os.replace(wd / part, wd / final)
         with self._lock:
             self._piece_frames[job.index] = float(job.frames)

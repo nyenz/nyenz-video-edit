@@ -854,3 +854,25 @@ def test_strong_even_out_brings_everything_close_and_catches_a_sudden_burst():
     assert abs(db(11, 14) - normal) < 1.5                   # 12 dB too loud before: now within 1.5 dB
     assert abs(db(23, 27) - normal) < 2.5                   # 12 dB too quiet before
     assert db(18.0, 18.15) - normal < 5.0                   # the shot: 13 dB over before
+
+
+def test_split_lets_the_models_memory_go(tmp_path, media):
+    """1.40.6: a "best" split and then Separate again held about 6 GB for good (the model's memory patterns plus a kept
+    copy of the model); an 8 GB PC ran out of memory. The model is now dropped after every split, and its memory
+    patterns are off."""
+    made = []
+
+    def factory(p):
+        made.append(1)
+        return scalar_engine
+    fake = tmp_path / "models" / S.MODEL_FILE
+    fake.parent.mkdir(parents=True, exist_ok=True)
+    fake.write_bytes(b"x" * 1_100_000)
+    sp = S.Splitter(tmp_path, engine_factory=factory, model_path=str(fake))
+    sp.start(media["speech"], 0, 3)
+    assert wait(sp)["state"] == "ready"
+    assert sp._engine is None and made == [1]
+    import inspect
+    from editforge import voicesplit as VS
+    for cls in (S.Engine, VS.VoiceEngine):
+        assert "enable_mem_pattern = False" in inspect.getsource(cls.__init__)
