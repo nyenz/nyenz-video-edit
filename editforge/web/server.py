@@ -26,7 +26,7 @@ import uuid
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from ..api import plan_text, prepare, read_script, validate_script
 from ..core.cache import atomic_write_json, home_dir
@@ -162,6 +162,23 @@ def _opencv_major() -> int:
 
 def examples_dir() -> Path:
     return Path(__file__).resolve().parents[2] / "examples"
+
+
+_LISTEN_LOCK = threading.Lock()
+
+
+def _near_list(text: str) -> Optional[List[Optional[float]]]:
+    """"0.31,,0.5" -> [0.31, None, 0.5]: where the person put the frame in each section (Tracking follows who stands there)."""
+    if not text:
+        return None
+    out: List[Optional[float]] = []
+    for part in text.split(",")[:5000]:
+        try:
+            v = float(part)
+            out.append(max(0.0, min(1.0, v)) if math.isfinite(v) else None)
+        except ValueError:
+            out.append(None)
+    return out
 
 
 class AppState:
@@ -1211,9 +1228,10 @@ class AppState:
         threading.Thread(target=run, name="editforge-subjects", daemon=True).start()
         return {k: v for k, v in job.items() if k != "samples"}
 
-    def subjects_status(self, pid: str) -> Dict[str, Any]:
+    def subjects_status(self, pid: str, near: Optional[Sequence[Optional[float]]] = None) -> Dict[str, Any]:
         """The state of Find who to follow, and when done the path of every section (source time, centre x) with the
-        project's own choices (who, feel, space in front)."""
+        project's own choices (who, feel, space in front). ``near``: per section (all pieces, in order), where the person
+        put the frame on the source (centre x 0..1) or None; then whoever stands there is followed."""
         from ..analysis import subjects as SU
         job = getattr(self, "subject_jobs", {}).get(pid)
         if not job:
@@ -1224,15 +1242,16 @@ class AppState:
             st = proj["settings"]
             cuts = SU._scene_cuts(self.home / "scenes", job["fp"])
             paths = []
-            for p in proj["pieces"]:
+            for i, p in enumerate(proj["pieces"]):
                 if p["off"]:
                     paths.append(None)
                     continue
+                hint = near[i] if near and i < len(near) else None
                 if p["follow"]["mode"] == "object" and p["follow"]["path"]:
                     paths.append([[t, x] for t, x, _y in p["follow"]["path"]])
                     continue
                 who = "faces" if p["follow"]["mode"] == "face" else st["follow_who"]
-                paths.append([list(q) for q in SU.range_path(job["samples"], p["start"], p["end"], cuts, who, st["follow_feel"], st["follow_room"])])
+                paths.append([list(q) for q in SU.range_path(job["samples"], p["start"], p["end"], cuts, who, st["follow_feel"], st["follow_room"], hint)])
             out["paths"] = paths
         return out
 
@@ -2132,9 +2151,10 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 self._json({"projects": self.state.list_projects()})
             elif re.fullmatch(rf"/api/projects/{PROJECT_ID}/subjects", path):
-                if self._guard() is None:
+                query = self._guard()
+                if query is None:
                     return
-                self._json(self.state.subjects_status(path.split("/")[3]))
+                self._json(self.state.subjects_status(path.split("/")[3], _near_list((query.get("near") or [""])[0])))
             elif re.fullmatch(rf"/api/projects/{PROJECT_ID}/history", path):
                 if self._guard() is None:
                     return
@@ -2403,6 +2423,11 @@ class Handler(BaseHTTPRequestHandler):
                 if data is None:
                     return
                 self._json(self._beats(str(data.get("input", ""))))
+            elif path == "/api/sentences":
+                data = self._read_json()
+                if data is None:
+                    return
+                self._json(self._sentences(data))
             elif path == "/api/track":
                 data = self._read_json()
                 if data is None:
@@ -2785,6 +2810,36 @@ class Handler(BaseHTTPRequestHandler):
             raise EditForgeError("That file has no sound, so there is no beat to find.", "Choose a music file.")
         beats = Analyzer(info).beats()
         return {"tempo": beats.tempo, "beats": beats.beats, "duration": info.duration, "notes": beats.notes}
+
+    def _sentences(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        """Finish the sentences: for each section (source start, end), where talking that goes on at its end stops (and,
+        with "starts", where talking going on at its start began). Heard on this computer by the small speech model."""
+        from ..analysis import talk
+        src = self.state.resolve_input(str(data.get("input", "")))
+        info = probe_media(src)
+        if not info.has_audio:
+            raise EditForgeError("This video has no sound, so there is no talking to finish.", "Choose a video with sound.")
+        ranges = []
+        for q in (data.get("ranges") if isinstance(data.get("ranges"), list) else [])[:5000]:
+            try:
+                a, b = float(q[0]), float(q[1])
+            except (TypeError, ValueError, IndexError):
+                raise EditForgeError("A section's times are missing.", "Try again.")
+            if not (math.isfinite(a) and math.isfinite(b)) or b <= a:
+                raise EditForgeError("A section's times are not right.", "Try again.")
+            ranges.append((max(0.0, a), min(info.duration, b)))
+        if not ranges:
+            raise EditForgeError("There are no sections to finish.", "Cut the video into sections first.")
+        try:
+            max_end = max(0.3, min(10.0, float(data.get("max_end", 3.0))))
+            max_start = max(0.0, min(5.0, float(data.get("max_start", 1.5))))
+        except (TypeError, ValueError):
+            max_end, max_start = 3.0, 1.5
+        with _LISTEN_LOCK:                   # one at a time: the model is small, two at once would only be slower
+            if getattr(self.state, "listener", None) is None:
+                self.state.listener = talk.Listener()
+            edges = talk.sentence_edges(src, ranges, info.duration, max_end, max_start, bool(data.get("starts", True)), self.state.listener)
+        return {"edges": edges, "duration": info.duration}
 
     def _track(self, data: Dict[str, Any]) -> Dict[str, Any]:
         """Follow the thing inside a box the user drew on the video, between two times."""

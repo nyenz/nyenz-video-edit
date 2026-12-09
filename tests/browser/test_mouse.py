@@ -249,6 +249,7 @@ def test_a_menu_stays_open_while_another_list_glides(live, page, movie_id):
     y = y_of(page, "#laneC")
     page.mouse.click(x_of(page, 45), y, button="right")
     page.wait_for_selector(".menu.ctx", state="visible")
+    page.wait_for_timeout(400)                              # scrolls right after opening are the browser's own, not yours
     page.evaluate("() => { const l = document.querySelector('#clips'); let n = l; while (n && n.scrollHeight <= n.clientHeight) n = n.parentElement; (n || l).scrollTop += 40; (n || l).dispatchEvent(new Event('scroll')); }")
     page.wait_for_timeout(150)
     assert page.is_visible(".menu.ctx")                     # the list moved, not the timeline: still open

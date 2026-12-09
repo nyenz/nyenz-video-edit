@@ -232,7 +232,7 @@ const Frame = (function () {
       if (small) {
         if (!lockX) fr.mask.x = +Math.min(1, Math.max(0, cx / W)).toFixed(4);
         if (!lockY) fr.mask.y = +Math.min(1, Math.max(0, cy / H)).toFixed(4);
-      } else { fr.x = +Math.max(-2, Math.min(2, (cx - W / 2) / (W / 2))).toFixed(4); fr.y = +Math.max(-2, Math.min(2, (cy - H / 2) / (H / 2))).toFixed(4); }
+      } else { fr.x = +Math.max(-4, Math.min(4, (cx - W / 2) / (W / 2))).toFixed(4); fr.y = +Math.max(-4, Math.min(4, (cy - H / 2) / (H / 2))).toFixed(4); }   // up to 4: a 9:16 frame on a wide video needs more than 2 to reach its edge (1.40.7)
     } else if (d.id === "rot") {
       let ang = Math.atan2(p.y - g0.cy, p.x - g0.cx) * 180 / Math.PI + 90;
       ang = norm180(ang);

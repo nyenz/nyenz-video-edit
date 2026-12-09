@@ -47,6 +47,45 @@ def test_choosing_who_to_follow():
     assert clean_settings({"follow_who": "x"})["follow_who"] == "auto"
 
 
+def test_tracking_follows_who_you_put_the_frame_on():
+    """1.40.7: you move the tall frame onto someone, then Track: it follows that one, not whoever stands out most (it
+    "just zoomed in" on the biggest thing before). When that one leaves, the one closest to where it was."""
+    big_right = box(0, 0.62, 0.05, 0.98, 0.95)                      # stands out most
+    small_left = lambda x: box(0, x - 0.06, 0.3, x + 0.06, 0.8)     # noqa: E731 - walks right, slowly
+    s = {t / 3: [big_right, small_left(0.15 + 0.01 * t)] for t in range(12)}
+    assert all(x > 0.7 for _, x in SU.subject_path(s, 0, 4))                  # no hint: the big one
+    p = SU.subject_path(s, 0, 4, feel="lively", near=0.2)                   # frame put on the left one
+    assert p[0][1] < 0.3 and all(x < 0.4 for _, x in p)
+    # the left one leaves: the next is the nearest to where it was (a second one on the left), not the big one
+    s3 = {t / 3: [big_right] + ([small_left(0.2)] if t < 6 else [small_left(0.3)]) for t in range(15)}
+    s3 = {t: [b for b in bs] for t, bs in s3.items()}
+    p3 = SU.subject_path(s3, 0, 5, feel="lively", near=0.2)
+    assert all(x < 0.45 for _, x in p3)
+    # range_path passes the hint to every shot
+    assert all(x < 0.4 for _, x in SU.range_path(s, 0, 4, [2.0], "auto", "lively", False, 0.2))
+
+
+def test_where_you_put_the_frame_reaches_the_server_and_tracking_off_is_kept():
+    from editforge.project import clean_place
+    from editforge.web.server import _near_list
+    assert _near_list("0.31,,0.5,x,2,nan") == [0.31, None, 0.5, None, 1.0, None]
+    assert _near_list("") is None
+    assert clean_place({"x": 0.3, "notrack": True})["notrack"] is True
+    assert "notrack" not in clean_place({"x": 0.3})
+    tracked = clean_place({"x": 0.3, "notrack": True, "track": {"path": [[0, 0.1, 0], [1, 0.2, 0]], "auto": True}})
+    assert "notrack" not in tracked and tracked["track"]["auto"]
+    kept_base = clean_place({"x": 0.4, "track": {"path": [[0, 0.1, 0], [1, 0.2, 0]], "auto": True, "base": 0.3}})
+    assert kept_base["track"]["base"] == 0.3                       # a drag after tracking stays your own shift
+
+
+def test_a_tall_frame_can_reach_the_edge_of_a_wide_video():
+    """1.40.7: the frame's place was kept within 2 (half-widths of the canvas). A 9:16 frame on a 16:9 video needs 2.16
+    to reach the edge, so near the edges the export showed a different part than the preview (and dragging stopped)."""
+    from editforge.project import clean_place, clean_settings
+    assert clean_place({"x": 2.16, "y": -2.5})["x"] == 2.16 and clean_place({"x": 9})["x"] == 4.0
+    assert clean_settings({"frame": {"ratio": "9:16", "x": -2.16}})["frame"]["x"] == -2.16
+
+
 def _stop_sign_video(path, seconds=6):
     """A stop sign that moves from the left to the right of a 16:9 picture (the detector knows stop signs)."""
     frames = []
