@@ -371,7 +371,7 @@ def clean_place(raw: Any) -> Optional[Dict[str, float]]:
     """A piece's own position of the video layer: {x, y, scale, rotate} (the same meaning as in the frame)."""
     if not isinstance(raw, dict):
         return None
-    out: Dict[str, Any] = {"x": round(_num(raw.get("x"), 0.0, -2.0, 2.0), 4), "y": round(_num(raw.get("y"), 0.0, -2.0, 2.0), 4),
+    out: Dict[str, Any] = {"x": round(_num(raw.get("x"), 0.0, -4.0, 4.0), 4), "y": round(_num(raw.get("y"), 0.0, -4.0, 4.0), 4),
                            "scale": round(_num(raw.get("scale"), 1.0, 0.1, 4.0), 3), "rotate": round(_num(raw.get("rotate"), 0.0, -180.0, 180.0), 2)}
     tr = raw.get("track") if isinstance(raw.get("track"), dict) else None
     if tr:                                          # Track: the picture moves so the tracked thing stays put on the canvas
@@ -390,6 +390,10 @@ def clean_place(raw: Any) -> Optional[Dict[str, float]]:
                             "axes": tr.get("axes") if tr.get("axes") in ("x", "xy") else "x"}
             if tr.get("auto"):
                 out["track"]["auto"] = True          # made by Tracking (Track every section), not by a box drawn by hand
+                if isinstance(tr.get("base"), (int, float)) and math.isfinite(tr["base"]):
+                    out["track"]["base"] = round(max(-4.0, min(4.0, float(tr["base"]))), 4)   # where the frame was: a later drag is your shift
+    if raw.get("notrack") and "track" not in out:
+        out["notrack"] = True                        # Tracking turned off for this section: Track every section leaves it
     return out
 
 
@@ -948,7 +952,7 @@ def clean_frame(raw: Any) -> Dict[str, Any]:
             "bg": raw.get("bg") if raw.get("bg") in FRAME_BGS else d["bg"],
             "blur": round(_num(raw.get("blur"), d["blur"], 0.0, 100.0), 1),
             "scale": round(_num(raw.get("scale"), 1.0, 0.1, 4.0), 3),
-            "x": round(_num(raw.get("x"), 0.0, -2.0, 2.0), 4), "y": round(_num(raw.get("y"), 0.0, -2.0, 2.0), 4),
+            "x": round(_num(raw.get("x"), 0.0, -4.0, 4.0), 4), "y": round(_num(raw.get("y"), 0.0, -4.0, 4.0), 4),
             "rotate": round(_num(raw.get("rotate"), 0.0, -180.0, 180.0), 2),
             "edge": round(_num(raw.get("edge"), 0.0, 0.0, 100.0), 1),     # soft edges of the video layer itself
             "mask": {"shape": m_raw.get("shape") if m_raw.get("shape") in MASK_SHAPES else "none",

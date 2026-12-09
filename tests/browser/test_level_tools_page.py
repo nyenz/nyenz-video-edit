@@ -108,9 +108,33 @@ def test_song_ends_with_the_video_and_cuts_go_on_the_beat(live, page, talk_id, c
     page.evaluate("() => { change(() => setLayer(0, { start: 0 }), { keepVideo: true }); }")
     page.click("#laneM .mpart")
     page.click("#right button:has-text('Cuts on the beat')")
+    page.click(".menu.ctx [role=menuitem]:has-text('Gentle')")
     page.wait_for_function("() => Math.abs(kept()[0].end - 10.0) < 0.06", timeout=60000)
     ends = page.evaluate("() => layout().slice(0, 3).map(r => r.out1)")
     assert all(abs(e * 2 - round(e * 2)) < 0.06 for e in ends), ends          # every cut on a beat (120 BPM: every 0.5 s)
+    assert page.errors == []
+
+
+def test_every_cut_on_a_beat_with_very_quick_cuts(live, page, talk_id, click_id):
+    """1.40.7: cuts quicker than the beat (0.3 s sections, beats every 0.5 s): with "Every cut on a beat" each cut lands
+    on a beat and no two land on the same one (a section shorter than a beat becomes one beat long)."""
+    open_final(live, page, talk_id, "Quick cuts")
+    page.evaluate("""(id) => {
+        change(() => { const ps = []; for (let k = 0; k < 20; k++) ps.push(fixPiece({ start: 1 + k * 1.3, end: 1 + k * 1.3 + (k % 2 ? 0.3 : 0.8), off: false, speed: 1, reverse: false, mute: false, volume: 1 }));
+          S.proj.pieces = ps; });
+        S.proj.settings.layers = [{ file: id, volume: 1, mute: false, solo: false }]; loadFiles(); refreshAll(); }""", click_id)
+    page.wait_for_selector("#laneM .mpart")
+    page.click("#laneM .mpart")
+    page.click("#right button:has-text('Cuts on the beat')")
+    page.click(".menu.ctx [role=menuitem]:has-text('Every cut on a beat')")
+    page.wait_for_selector(".toast:has-text('moved onto the beat')", timeout=60000)
+    outs = page.evaluate("() => layout().map(r => [r.out0, r.out1])")
+    cuts = [o[1] for o in outs[:-1]]
+    assert all(abs(c * 2 - round(c * 2)) < 0.06 for c in cuts), [round(c, 3) for c in cuts]           # every cut on a beat
+    assert all(b - a > 0.3 for a, b in outs), outs                            # none shorter than most of a beat
+    assert len(set(round(c * 2) for c in cuts)) == len(cuts)                  # never two on the same beat
+    page.keyboard.press("Control+z")
+    assert abs(page.evaluate("() => kept()[1].end - kept()[1].start") - 0.3) < 1e-6
     assert page.errors == []
 
 
@@ -123,4 +147,19 @@ def test_made_for_sets_the_place_in_export(live, page, talk_id):
     page.keyboard.press("Escape")
     page.evaluate("() => saveNow()")
     assert live.call("GET", f"/api/projects/{pid}")["project"]["settings"]["made_for"] == "tv"
+    assert page.errors == []
+
+
+def test_a_menu_from_a_button_is_not_closed_by_the_browser_scrolling_to_it(live, page, talk_id):
+    """1.40.7: clicking a button low in a side panel made the browser scroll the panel to it, and that scroll closed the
+    menu the button had just opened (it looked like the button did nothing)."""
+    open_final(live, page, talk_id, "Menu scroll")
+    page.evaluate("""() => { const b = document.getElementById('right').getBoundingClientRect();
+        ctxMenu([['One', 'play', () => {}], ['Two', 'play', () => {}]], b.left + 4, b.top + 4); document.getElementById('right').dispatchEvent(new Event('scroll')); }""")
+    page.wait_for_timeout(100)
+    assert page.is_visible(".menu.ctx")
+    page.wait_for_timeout(400)
+    page.evaluate("() => document.dispatchEvent(new Event('scroll'))")
+    page.wait_for_timeout(100)
+    assert not page.is_visible(".menu.ctx")                                   # a real scroll later still closes it
     assert page.errors == []

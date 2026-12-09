@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.40.7 — tracking that follows your choice, Finish the sentences, every cut on a beat
+* **Tracking follows who you put the frame on.** Move the 9:16 frame onto someone, then Track: it follows that one (it
+  used to jump to whoever stood out most, so it looked like a plain zoom). It never zooms more than you chose: only
+  just enough to fill the frame. A drag after tracking stays as your own shift, also when you track again.
+* **Tracking off for one section:** right-click it, "Tracking off for this section". Track every section then leaves it
+  alone; "Track here again" turns it back on.
+* **The frame can reach the edge of a wide video.** Its place was kept within 2, but a 9:16 frame on a 16:9 video needs
+  2.16: near the edges the export showed a different part than the preview, and dragging stopped short.
+* **Finish the sentences** (Edit, left: and right-click any section): sections cut while someone talks get just long
+  enough to finish the sentence (at most 1, 2, 3 or 5 s), and can start where the sentence starts. A removed piece next
+  to them gives way; a kept one never gets covered. Heard on this computer by Silero VAD (MIT, 2 MB, inside the app).
+* **Cuts on the beat: "Every cut on a beat".** For quick cuts: each cut goes to its nearest beat, and a section shorter
+  than a beat becomes one beat long, so two cuts never share a beat. "Gentle" is the old way (¼ s at most).
+
 ## 1.40.6 — deep test round
 Found by a new tester that renders thousands of random projects (every setting, odd values on purpose) and checks every
 file, a crawler that clicks every button, tab and menu, and a run with the real sound models. Fixed:

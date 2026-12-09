@@ -275,8 +275,10 @@ def _calm(times: Sequence[float], xs: Sequence[Optional[float]], win: float, dea
 
 
 def subject_path(samples: Dict[float, List[Box]], a: float, b: float, who: str = "auto", feel: str = "steady",
-                 room: bool = False) -> List[Tuple[float, float]]:
-    """(source time, centre x 0..1) keyframes for one shot, from what was seen between a and b. Empty: nothing to follow."""
+                 room: bool = False, near: Optional[float] = None) -> List[Tuple[float, float]]:
+    """(source time, centre x 0..1) keyframes for one shot, from what was seen between a and b. Empty: nothing to follow.
+    ``near``: where the person put the frame (centre x of the source, 0..1). Then the one standing there is followed, not
+    the one that stands out most, and when it is gone the one closest to where it was."""
     from .facepath import simplify
     times = sorted(t for t in samples if a - 0.4 <= t <= b + 0.4)
     if not times:
@@ -305,18 +307,33 @@ def subject_path(samples: Dict[float, List[Box]], a: float, b: float, who: str =
     cur: Optional[Dict[str, Any]] = None
     gone_since: Optional[float] = None
     xs: List[Optional[float]] = []
+    def mean_x(tr: Dict[str, Any]) -> float:
+        early = sorted(tr["pts"])[:4]                 # where it is when it first shows up
+        return sum(tr["pts"][q][0][0] for q in early) / len(early)
+
+    def nearest(cands: List[Dict[str, Any]], x: float, t: Optional[float] = None) -> Dict[str, Any]:
+        return min(cands, key=lambda tr: abs((tr["pts"][t][0][0] if t is not None else mean_x(tr)) - x) - 0.02 * math.sqrt(max(tr["score"], 0.0)))
+    if near is not None:
+        near = max(0.0, min(1.0, float(near)))
+    last_x: Optional[float] = None
     for t in times:
         here = [tr for tr in tracks if t in tr["pts"]]
         if cur is None:
-            cur = max(tracks, key=lambda tr: tr["score"]) if t == times[0] else (max(here, key=lambda tr: tr["pts"][t][1]) if here else None)
+            if near is not None:
+                start = [tr for tr in tracks if min(tr["pts"]) <= times[0] + 1.0] or tracks
+                cur = nearest(start, near if last_x is None else last_x) if t == times[0] else (nearest(here, last_x if last_x is not None else near, t) if here else None)
+            else:
+                cur = max(tracks, key=lambda tr: tr["score"]) if t == times[0] else (max(here, key=lambda tr: tr["pts"][t][1]) if here else None)
         if cur is not None and t in cur["pts"]:
             gone_since = None
         elif cur is not None:
             gone_since = t if gone_since is None else gone_since
             if t - gone_since >= 1.0 and here:
-                cur = max(here, key=lambda tr: tr["pts"][t][1])
+                cur = nearest(here, last_x if last_x is not None else near, t) if near is not None else max(here, key=lambda tr: tr["pts"][t][1])
                 gone_since = None
-        xs.append(cur["pts"][t][0][0] if cur is not None and t in cur["pts"] else None)
+        x = cur["pts"][t][0][0] if cur is not None and t in cur["pts"] else None
+        last_x = x if x is not None else last_x
+        xs.append(x)
     if all(x is None for x in xs):
         return []
     win, dead = FEELS.get(feel, FEELS["steady"])
@@ -331,13 +348,14 @@ def subject_path(samples: Dict[float, List[Box]], a: float, b: float, who: str =
     return simplify(path)
 
 
-def range_path(samples: Dict[float, List[Box]], a: float, b: float, cuts: Sequence[float], who: str, feel: str, room: bool) -> List[Tuple[float, float]]:
+def range_path(samples: Dict[float, List[Box]], a: float, b: float, cuts: Sequence[float], who: str, feel: str, room: bool,
+               near: Optional[float] = None) -> List[Tuple[float, float]]:
     """The path for a stretch of source time: every shot inside it (between scene changes) looks for its own subject,
     and the frame jumps at the cut instead of gliding across it."""
     path: List[Tuple[float, float]] = []
     edges = [a] + [c for c in cuts if a + 0.3 < c < b - 0.3] + [b]
     for lo, hi in zip(edges, edges[1:]):
-        part = subject_path(samples, lo, hi, who, feel, room)
+        part = subject_path(samples, lo, hi, who, feel, room, near)
         if not part:
             part = [(lo, path[-1][1])] if path else []
         if len(part) == 1:

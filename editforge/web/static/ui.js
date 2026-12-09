@@ -46,6 +46,7 @@ const ICONS = {
   drop: "M12 3s7 7.5 7 12a7 7 0 0 1-14 0c0-4.5 7-12 7-12z",
   gauge: "M12 14l4-4M3.3 17a10 10 0 1 1 17.4 0",
   vol: "M11 5 6 9H2v6h4l5 4zM15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14",
+  mic: "M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3zM5 11a7 7 0 0 0 14 0M12 18v3M8 21h8",
   mute: "M11 5 6 9H2v6h4l5 4zM22 9l-6 6M16 9l6 6",
   reverse: "M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5",
   target: "M12 12m-9 0a9 9 0 1 0 18 0a9 9 0 1 0-18 0M12 12m-4 0a4 4 0 1 0 8 0a4 4 0 1 0-8 0M12 12h.01",
@@ -859,7 +860,9 @@ function ctxMenu(items, x, y) {
   const outside = (e) => { if (!m.contains(e.target) && !(m._sub && m._sub.contains(e.target))) closeCtx(); };
   const away = () => closeCtx();
   // only a scroll that moves what was clicked closes the menu: a list still gliding to a chosen row elsewhere must not
-  const scrolled = (e) => { const t = e.target; if (!t || t === document || t === document.documentElement || t === document.body || !origin || (t.contains && t.contains(origin))) closeCtx(); };
+  const opened = performance.now();
+  // a scroll right after opening is the browser bringing the clicked button into view (or a list settling): not you
+  const scrolled = (e) => { if (performance.now() - opened < 350) return; const t = e.target; if (!t || t === document || t === document.documentElement || t === document.body || !origin || (t.contains && t.contains(origin))) closeCtx(); };
   setTimeout(() => { document.addEventListener("mousedown", outside, true); document.addEventListener("contextmenu", outside, true); }, 0);
   document.addEventListener("keydown", key, true);
   window.addEventListener("blur", away); window.addEventListener("resize", away); document.addEventListener("scroll", scrolled, true);

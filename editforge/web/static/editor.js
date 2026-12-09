@@ -309,6 +309,7 @@ function refreshAll(opts) {
   S.sel = new Set([...S.sel].filter((p) => !p.off && cur().includes(p)));
   renderTimeline(); renderInspector(); renderLengths(); renderSteps(); renderStepbar(); if (S.mode === "edit") renderChoose();
   if (S.check) renderCheck();
+  talkLabel();
   if (S.studio && $("stMarksN")) $("stMarksN").textContent = String((S.proj.settings.markers || []).length);
   if (S.mode === "final" && Frame.editing) { const sig = selList().length + ":" + placeScopeKey(); if (sig !== S.panelSig) { S.panelSig = sig; Frame.renderPanel(); } }
   if (!(opts && opts.keepVideo)) showFrame();
@@ -1825,7 +1826,11 @@ function renderMusicInspector(R) {
     songStartField(x, setTrack, lk),
     el("div", { class: "btns" },
       btn("Ends with the video", { icon: "outp", cls: "sm ghost", title: "Start the song so its own ending lands at the end of the video", onclick: () => songEndsWithVideo(i) }),
-      btn("Cuts on the beat", { icon: "magnet", cls: "sm ghost", title: "Move each cut between sections a little, so it lands on a beat of this song", onclick: () => cutsOnBeat(i) })),
+      btn("Cuts on the beat", { icon: "magnet", cls: "sm ghost", title: "Move the cuts between sections onto the beats of this song", onclick: (e) => {
+        const b = e.currentTarget.getBoundingClientRect();
+        ctxMenu([["Gentle: only cuts close to a beat (¼ s at most)", "magnet", () => cutsOnBeat(i, false)],
+          ["Every cut on a beat (sections shorter than a beat get one beat long)", "pulse", () => cutsOnBeat(i, true)]], b.left, b.bottom + 4);
+      } })),
     fadeFields(x.fade_in === undefined ? 0.5 : x.fade_in, x.fade_out === undefined ? 1.5 : x.fade_out, (k, v) => setTrack(k === "fin" ? { fade_in: v } : { fade_out: v }), lk,
       ["Song fades in", "Song fades out"]),
     shapeBox((k) => (x.shape || {})[k] || (k === "tone" ? "" : 0),
@@ -2150,30 +2155,104 @@ async function songEndsWithVideo(i) {
   refreshAll({ keepVideo: true }); if (S.playing) musicPlay();
   toast(D >= T ? "The song now starts at " + fmtTime(start, 1) + ", so it ends with the video." : "The song is shorter than the video, so it starts from its beginning and plays again; its fade ends with the video.");
 }
+// ---- Finish the sentences: a section cut while someone talks gets just long enough to finish (and, if asked, starts
+// where the sentence starts). The speech model runs on this computer (Silero VAD, inside the app).
+const Talk = { max: 3, starts: true, busy: false };
+try { Talk.max = +localStorage.getItem("ef.talkMax") || 3; Talk.starts = localStorage.getItem("ef.talkStarts") !== "0"; } catch (e) { /* storage not available */ }
+function renderTalk() {
+  const m = $("talkMax"), st = $("talkStarts"); if (!m || !st) return;
+  m.replaceChildren(segmented([["1", "1 s"], ["2", "2 s"], ["3", "3 s"], ["5", "5 s"]], String(Talk.max), (v) => { Talk.max = +v; try { localStorage.setItem("ef.talkMax", v); } catch (e) { /* storage */ } }));
+  st.replaceChildren(segmented([["1", "Start earlier too"], ["0", "Only the ends"]], Talk.starts ? "1" : "0", (v) => { Talk.starts = v === "1"; try { localStorage.setItem("ef.talkStarts", v); } catch (e) { /* storage */ } }));
+  talkLabel();
+}
+function talkLabel() {
+  const lab = $("talkBtn") && $("talkBtn").querySelector("span"); if (!lab || !S.proj) return;
+  const n = selList().length; lab.textContent = n > 1 ? "Finish the sentences (" + n + " chosen)" : "Finish the sentences";
+}
+async function finishSentences(ps) {
+  if (Talk.busy) return;
+  if (locked()) { lockedNote(); return; }
+  if (!S.info.has_audio) { toast("This video has no sound, so there is no talking to finish.", true); return; }
+  const list = (ps && ps.length ? ps : (selList().length > 1 ? selList() : kept())).filter((p) => !p.off && !p.reverse && p.end - p.start > 0.05);
+  if (!list.length) { toast("There are no sections to finish (reversed sections are left as they are).", true); return; }
+  const note = $("talkNote"), btnEl = $("talkBtn");
+  const say = (t, bad) => { if (note) { note.textContent = t; note.classList.toggle("bad", !!bad); } };
+  Talk.busy = true; if (btnEl) btnEl.classList.add("busy"); say("Listening to " + list.length + " section" + (list.length > 1 ? "s" : "") + "…");
+  let r;
+  try {
+    r = await api("/api/sentences", { method: "POST", json: { input: S.proj.source, ranges: list.map((p) => [p.start, p.end]), max_end: Talk.max, max_start: Math.min(1.5, Talk.max), starts: Talk.starts } });
+  } catch (e) { say(errText(e), true); toast(errText(e), true); return; }
+  finally { Talk.busy = false; if (btnEl) btnEl.classList.remove("busy"); }
+  const all = cur(), D = S.info.duration;
+  let longer = 0, earlier = 0, added = 0, still = 0;
+  const ok = change(() => {
+    list.forEach((p, i) => {
+      const e = r.edges[i]; if (!e) return;
+      if (e.end_why === "long") still++;
+      if (e.start_why === "long" && Talk.starts) still++;
+      if (e.end !== null && e.end > p.end + 0.02) {
+        let to = Math.min(D, e.end);
+        // never into the next section you kept (that part is shown already); a removed piece there gives way
+        for (const q of all) if (q !== p && !q.off && q.start >= p.end - 0.01 && q.start < to) to = q.start;
+        if (to > p.end + 0.02) {
+          for (const q of all) if (q !== p && q.off && Math.abs(q.start - p.end) < 0.01) q.start = +Math.min(to, q.end - 0.04).toFixed(4);
+          added += (to - p.end) / p.speed; p.end = +to.toFixed(4); longer++;
+        }
+      }
+      if (Talk.starts && e.start !== null && e.start < p.start - 0.02) {
+        let to = Math.max(0, e.start);
+        for (const q of all) if (q !== p && !q.off && q.end <= p.start + 0.01 && q.end > to) to = q.end;
+        if (to < p.start - 0.02) {
+          for (const q of all) if (q !== p && q.off && Math.abs(q.end - p.start) < 0.01) q.end = +Math.max(to, q.start + 0.04).toFixed(4);
+          added += (p.start - to) / p.speed; p.start = +to.toFixed(4); earlier++;
+        }
+      }
+    });
+  });
+  if (!ok) { say(""); return; }
+  const parts = [];
+  if (longer) parts.push(longer + " section" + (longer > 1 ? "s" : "") + " made longer");
+  if (earlier) parts.push(earlier + (earlier > 1 ? " starts" : " start") + " moved earlier");
+  const msg = parts.length ? parts.join(", ") + " (+" + added.toFixed(1) + " s, video now " + fmtTime(finalTotal()) + "). Ctrl + Z undoes it." : "No section stops in the middle of someone talking.";
+  const tail = still ? " " + still + " place" + (still > 1 ? "s" : "") + " still talking after " + Talk.max + " s with no pause to stop at: left as they are." : "";
+  say(msg + tail); toast(msg + tail, !parts.length && !!still);
+  renderTalk();
+}
 /** Cuts on the beat: each cut between sections moves (a little, never more than a quarter second, earlier or later) onto
  *  a beat of the song. */
-async function cutsOnBeat(i) {
+async function cutsOnBeat(i, strong) {
   const x = layers()[i]; if (!x) return;
   if (locked()) { lockedNote(); return; }
   let r; try { r = await api("/api/beats", { method: "POST", json: { input: x.file } }); } catch (e) { toast(errText(e), true); return; }
   if (!r.beats || !r.beats.length) { toast("No beat was found in this song.", true); return; }
   const off = +x.start || 0, D = r.duration || 1e9, beats = [];
-  for (let k = 0; ; k++) { let any = false; for (const b of r.beats) { const t = b - off + k * D; if (t > rawTotal() + 1) break; if (t >= 0) beats.push(t); any = true; } if (!any || k > 50 || r.beats[0] - off + (k + 1) * D > rawTotal()) break; }
-  let n = 0;
+  const upto = rawTotal() + (strong ? kept().length * 2 : 0) + 1;     // "Every cut" can make the video longer: beats past its end too
+  for (let k = 0; ; k++) { let any = false; for (const b of r.beats) { const t = b - off + k * D; if (t > upto) break; if (t >= 0) beats.push(t); any = true; } if (!any || k > 500 || r.beats[0] - off + (k + 1) * D > upto) break; }
+  beats.sort((a, b) => a - b);
+  const gaps = beats.slice(1).map((t, k) => t - beats[k]).filter((g) => g > 0.1).sort((a, b) => a - b);
+  const beat = gaps.length ? gaps[gaps.length >> 1] : 0.5;          // one beat (the middle of the gaps)
+  // Gentle: a cut moves at most a quarter second. Every cut: each cut goes to its nearest beat (at most half a beat);
+  // a section shorter than a beat becomes one beat long, so two cuts never land on the same beat.
+  const reach = strong ? beat / 2 + 0.01 : 0.26, minLen = strong ? beat * 0.75 : 0.3;
+  let n = 0, longer = 0, missed = 0;
   if (!change(() => {
     for (let j = 0; j < kept().length - 1; j++) {
       const r1 = layout()[j], p = r1.p, cut = r1.out1;               // positions move as earlier cuts move
-      const b = beats.reduce((best, t) => (Math.abs(t - cut) <= 0.26 && (best === null || Math.abs(t - cut) < Math.abs(best - cut)) ? t : best), null);
-      if (b === null || Math.abs(cut - b) < 0.01) continue;
-      const len = (b - r1.out0) * p.speed; if (len < 0.3) continue;
-      if (p.reverse) { const st = p.end - len; if (st < 0) continue; p.start = +st.toFixed(4); }          // earlier: shorter; later: a little longer
-      else { const en = p.start + len; if (en > S.info.duration) continue; p.end = +en.toFixed(4); }
+      let b = beats.reduce((best, t) => (Math.abs(t - cut) <= reach && (best === null || Math.abs(t - cut) < Math.abs(best - cut)) ? t : best), null);
+      if (strong && b !== null && b - r1.out0 < minLen) b = beats.find((t) => t - r1.out0 >= minLen) ?? null;   // too short: the next beat
+      if (b === null) { if (strong) missed++; continue; }
+      if (Math.abs(cut - b) < 0.01) continue;
+      const len = (b - r1.out0) * p.speed; if (len < 0.1) continue;
+      if (p.reverse) { const st = p.end - len; if (st < 0) { missed++; continue; } p.start = +st.toFixed(4); }          // earlier: shorter; later: a little longer
+      else { const en = p.start + len; if (en > S.info.duration) { missed++; continue; } p.end = +en.toFixed(4); }
+      if (b > cut) longer++;
       n++;
     }
     markHand();
   })) return;
   refreshAll();
-  toast(n ? n + " cut" + (n > 1 ? "s" : "") + " moved onto the beat (" + Math.round(r.tempo || 0) + " BPM). Ctrl + Z undoes it." : "The cuts are already on the beat.");
+  const bpm = Math.round(r.tempo || 60 / beat);
+  toast(n ? n + " cut" + (n > 1 ? "s" : "") + " moved onto the beat (" + bpm + " BPM" + (strong ? ", " + longer + " section" + (longer === 1 ? "" : "s") + " a little longer" : "") + ")." + (missed ? " " + missed + " could not move (the video ends there)." : "") + " Ctrl + Z undoes it." : "The cuts are already on the beat.");
 }
 /** Ask for a stretch of time ("0:10 - 0:25") and hand it on. */
 async function chooseByTime(fn) {
@@ -2670,8 +2749,10 @@ function timelineMenu(e) {
       ["Cut after here", "cuta", () => cutSide("after", t), { key: "W", off: lk, why }],
       ["Cut on the exact picture change near here", "scissors", () => cutExact(t), { off: lk, why }],
       ["Find scene changes in this section", "search", () => findCutsIn(p), { off: lk, why }],
+      [n > 1 && S.sel.has(p) ? "Finish the sentences in " + n + " sections" : "Finish the sentence here", "mic", () => finishSentences(n > 1 && S.sel.has(p) ? selList() : [p]), { off: lk || !S.info.has_audio, why: lk ? why : "This video has no sound." }],
       S.mode === "final" && S.info.has_video ? ["Track something here…", "target", () => startTrack(p), { off: trackLocked("video") }] : null,
-      S.mode === "final" && p.place && p.place.track ? ["Stop tracking", "x", () => stopTrack([p])] : null,
+      S.mode === "final" && p.place && p.place.track ? ["Tracking off for this section", "x", () => stopTrack(S.sel.has(p) && S.sel.size > 1 ? selList() : [p])] : null,
+      S.mode === "final" && p.place && p.place.notrack ? ["Track here again", "target", () => resumeTrack(S.sel.has(p) && S.sel.size > 1 ? selList() : [p]), { off: trackLocked("video") }] : null,
       "-",
       [n > 1 ? "Duplicate " + n + " sections" : "Duplicate", "copy", duplicateSelected, { key: "Ctrl+D", off: lk, why }],
       ["Select all", "grid", () => { S.sel = new Set(kept()); refreshAll({ keepVideo: true }); }, { key: "Ctrl+A" }],
@@ -3077,18 +3158,18 @@ function updateFollowNote() { const n = $("followNote"); if (n && S.subj && S.su
 function frameTrackBox() {
   const st = S.proj.settings, sj = S.subj || {};
   const f = Frame.full(st.frame), sh0 = pictureShare(f);
-  const n = kept().filter((p) => p.place && p.place.track && p.place.track.auto).length;
+  const n = kept().filter((p) => p.place && p.place.track && p.place.track.auto).length, offN = kept().filter((p) => p.place && p.place.notrack).length;
   const set = (k, v) => { change(() => { st[k] = v; }, { keepVideo: true }); renderShape(); };
   return el("div", { class: "follow-box" },
-    el("div", { class: "row between" }, el("b", { text: "Tracking" }), el("span", { class: "note num", text: n ? n + " of " + kept().length + " sections" : "off" })),
-    el("p", { class: "note", text: "Each section follows whoever (or whatever) stands out most in its shots; when they leave, the next one." + (sh0.w <= 1.001 ? " The picture is zoomed to fill the frame first." : "") }),
+    el("div", { class: "row between" }, el("b", { text: "Tracking" }), el("span", { class: "note num", text: (n ? n + " of " + kept().length + " sections" : "off") + (offN ? " · " + offN + " off" : "") })),
+    el("p", { class: "note", text: "Each section follows whoever (or whatever) stands out most in its shots; when they leave, the next one. Move the frame onto someone first and it follows that one. Right-click a section to turn tracking off there." + (sh0.w <= 1.001 ? " The picture is zoomed to fill the frame first." : "") }),
     el("div", { class: "field" }, el("span", { text: "Follow" }), segmented([["auto", "Auto"], ["people", "People"], ["faces", "Faces"], ["biggest", "Biggest thing"]], st.follow_who || "auto", (v) => set("follow_who", v))),
     el("div", { class: "field" }, el("span", { text: "Feel" }), segmented([["steady", "Steady"], ["lively", "Lively"]], st.follow_feel || "steady", (v) => set("follow_feel", v))),
     el("div", { class: "field" }, el("span", { text: "Space in front" }), segmented([["0", "Off"], ["1", "On"]], st.follow_room ? "1" : "0", (v) => set("follow_room", v === "1"))),
     el("span", { class: "note", id: "followNote", text: sj.state === "running" ? (sj.message || "Finding who to follow") + "… " + Math.round((sj.progress || 0) * 100) + "%" : "" }),
     el("div", { class: "btns" },
       btn(n ? "Track again" : "Track every section", { icon: "target", cls: "sm primary", onclick: () => autoTrackFrame() }),
-      n ? btn("Stop tracking", { icon: "x", cls: "sm ghost", onclick: () => stopTrack(kept().filter((p) => p.place && p.place.track)) }) : null));
+      n ? btn("Stop tracking", { icon: "x", cls: "sm ghost", onclick: () => stopTrack(kept().filter((p) => p.place && p.place.track), false) }) : null));
 }
 /** The Tracking card of the Picture panel: with a tall (or narrower) frame, Track every section; else how to start. */
 function renderTrackPanel() {
@@ -3112,13 +3193,15 @@ async function autoTrackFrame() {
   if (Math.abs(f0.rotate) > 0.5) { toast("Turn the picture back to straight (Rotate 0) first, then track.", true); return; }
   try {
     await saved();
+    const near = "?near=" + trackHints().map((v) => v === null ? "" : v.toFixed(4)).join(",");
     let r = await api("/api/projects/" + S.id + "/subjects", { method: "POST", json: {} });
     S.subj = r; renderShape();
     while (r.state === "running") { await new Promise((ok) => setTimeout(ok, 800)); r = await api("/api/projects/" + S.id + "/subjects"); S.subj = r; updateFollowNote(); }
+    if (r.state === "done") r = Object.assign({}, r, await api("/api/projects/" + S.id + "/subjects" + near));
     if (r.state !== "done") { toast(r.error || "Tracking could not look at the video.", true); renderShape(); return; }
     const RAT = { "9:16": 9 / 16, "16:9": 16 / 9, "4:3": 4 / 3, "3:4": 3 / 4, "1:1": 1, "4:5": 4 / 5, "2.35:1": 2.35, "2:1": 2, "1.85:1": 1.85, "5.8in": 9 / 19.5 };
     const va = S.info.width / S.info.height, ca = RAT[f0.ratio] || va;
-    let zoomed = false, n = 0;
+    let zoomed = false, n = 0, off = 0;
     change(() => {
       const base = Frame.full(S.proj.settings.frame);
       if (va > ca && base.scale < va / ca - 1e-3) { S.proj.settings.frame = Object.assign({}, S.proj.settings.frame, { scale: +(va / ca).toFixed(4) }); zoomed = true; }
@@ -3126,17 +3209,21 @@ async function autoTrackFrame() {
       S.proj.pieces.forEach((p, i) => {
         const path = r.paths[i];
         if (p.off || !path || !path.length) return;
+        if (p.place && p.place.notrack) { off++; return; }                      // Tracking turned off for this section
         if (p.place && p.place.track && !p.place.track.auto) return;           // tracked by hand: kept
         const own = Object.assign({ x: fr.x, y: fr.y, scale: fr.scale, rotate: fr.rotate }, p.place || {});
-        own.scale = fr.scale;
-        const pts = path.map(([t, cx]) => [t, +clamp(-(cx - 0.5) * sh.w * 2 - own.x, -lim - own.x, lim - own.x).toFixed(5), 0]);
-        own.track = { path: pts.length > 1 ? pts : pts.concat([[p.end, pts[0][1], 0]]), found: 1, axes: "x", auto: true };
+        own.scale = Math.max(own.scale || 0, fr.scale);                          // never more zoom than you chose
+        const shw = sh.w * own.scale / fr.scale, lm = Math.max(0, shw - 1);
+        // the path is kept against where the frame was when tracked: a drag after that stays as your own shift
+        const base = own.track && own.track.auto && typeof own.track.base === "number" ? own.track.base : own.x;
+        const pts = path.map(([t, cx]) => [t, +clamp(-(cx - 0.5) * shw * 2 - base, -lm - own.x, lm - own.x).toFixed(5), 0]);
+        own.track = { path: pts.length > 1 ? pts : pts.concat([[p.end, pts[0][1], 0]]), found: 1, axes: "x", auto: true, base: +base.toFixed(4) };
         p.place = own; n++;
       });
     }, { keepVideo: true });
     Frame.refresh && Frame.refresh();
     renderShape(); if (typeof Frame.renderPanel === "function") Frame.renderPanel();
-    toast(n ? "Tracking on in " + n + " section" + (n > 1 ? "s" : "") + (zoomed ? " (the picture was zoomed to fill the frame)" : "") + ". Play it to see. Sections tracked by hand were kept." : "Nothing to follow was found in these sections.", !n);
+    toast(n ? "Tracking on in " + n + " section" + (n > 1 ? "s" : "") + (zoomed ? " (the picture was made just big enough to fill the frame)" : "") + ". Where you had moved the frame, it follows who stands there. Play it to see." + (off ? " " + off + " section" + (off > 1 ? "s have" : " has") + " tracking off." : "") : "Nothing to follow was found in these sections.", !n);
   } catch (e) { toast(errText(e), true); }
 }
 /** After an edit in a tracking shape: find what is missing (only new parts are looked at) and refresh the paths. */
@@ -3512,10 +3599,34 @@ function startTrack(p) {
   };
   layer.addEventListener("pointerdown", down); layer.addEventListener("pointermove", move); layer.addEventListener("pointerup", up);
 }
-function stopTrack(ps) {
-  change(() => { for (const p of ps) if (p.place && p.place.track) { const o = Object.assign({}, p.place); delete o.track; p.place = o; } }, { keepVideo: true });
-  Frame.refresh && Frame.refresh();
-  toast("Tracking removed.");
+/** Stop tracking: the section keeps where the frame is now and Track every section leaves it alone (until "Track here again"). */
+function stopTrack(ps, keepOff = true) {
+  change(() => {
+    for (const p of ps) {
+      const o = Object.assign({}, p.place || {});
+      if (o.track) { o.x = +(o.x + trackOffset(o, p.start)[0]).toFixed(4); if (o.track.axes === "xy") o.y = +(o.y + trackOffset(o, p.start)[1]).toFixed(4); }
+      delete o.track; if (keepOff) o.notrack = true; p.place = o;
+    }
+  }, { keepVideo: true });
+  Frame.refresh && Frame.refresh(); renderTrackPanel && renderTrackPanel();
+  toast(keepOff ? "Tracking off for " + (ps.length > 1 ? ps.length + " sections" : "this section") + ". Track every section now leaves " + (ps.length > 1 ? "them" : "it") + " alone. Right-click, Track here again, to undo." : "Tracking removed. Ctrl + Z undoes it.");
+}
+function resumeTrack(ps) {
+  change(() => { for (const p of ps) if (p.place && p.place.notrack) { const o = Object.assign({}, p.place); delete o.notrack; p.place = o; } }, { keepVideo: true });
+  autoTrackFrame();
+}
+/** Where you put the frame in each section, as the centre x of the original video (0..1), or null where it is still in the
+ *  middle: Tracking then follows whoever stands there instead of whoever stands out most. */
+function trackHints() {
+  const fr = Frame.full(S.proj.settings.frame), sh = pictureShare(fr);
+  return S.proj.pieces.map((p) => {
+    if (p.off) return null;
+    const pl = p.place || {}, sc = pl.scale || fr.scale, w = sh.w * sc / fr.scale;
+    if (w <= 1.001) return null;                                    // the whole width shows: nothing was chosen
+    const x = (typeof pl.x === "number" ? pl.x : fr.x) + (pl.track ? trackOffset(pl, p.start)[0] : 0);
+    if (Math.abs(x) < 0.02) return null;
+    return clamp(0.5 - x / (2 * w), 0, 1);
+  });
 }
 function trackBox(ps) {
   const tr = ps.map((p) => p.place && p.place.track).filter(Boolean);
@@ -4015,7 +4126,7 @@ const Studio = {
   moveCutTools() {
     const host = $("studioCut");
     host.append(el("div", { class: "side-h" }, el("h2", { text: "Cut" })));
-    for (const name of ["cut", "pattern"]) {
+    for (const name of ["cut", "pattern", "talk"]) {
       const d = document.querySelector('details[data-sec="' + name + '"]');
       if (!d) continue;
       d.open = true; host.append(d);
@@ -4114,6 +4225,8 @@ function wire() {
     cutInto(sec);
   });
   // pattern
+  $("talkBtn").addEventListener("click", () => finishSentences());
+  renderTalk();
   $("patRemove").addEventListener("click", () => { const h = patternHits(); if (!h.length) return; const gone = Studio.rangesOf(h); if (!change(() => { for (const p of h) p.off = true; S.sel.clear(); setRule("remove"); Studio.closeMarks(gone); })) return; renderPattern(); toast(Steps.countUnits(h) + " pieces removed · video now " + fmtTime(finalTotal())); });
   $("patKeep").addEventListener("click", () => { const h = new Set(patternHits()); if (!h.size) return; const gone = kept().filter((p) => !h.has(p)), gr = Studio.rangesOf(gone); if (!change(() => { for (const p of gone) p.off = true; S.sel.clear(); setRule("keep"); Studio.closeMarks(gr); })) return; renderPattern(); toast(Steps.countUnits(gone) + " pieces removed · video now " + fmtTime(finalTotal())); });
   $("patSelect").addEventListener("click", () => { S.sel = new Set(patternHits()); refreshAll({ keepVideo: true }); });
