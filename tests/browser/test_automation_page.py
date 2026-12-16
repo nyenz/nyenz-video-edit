@@ -1,0 +1,105 @@
+"""Automation, in a real browser: start it from Home, it finds the best parts and makes the Edit versions by itself
+(nothing rendered), the projects show under Automation and not in Edit, a version opens in the Edit page, and Delete
+sends its projects to the trash of Edit."""
+
+from __future__ import annotations
+
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+
+SPEECH = Path(__file__).resolve().parents[1] / "data" / "speech_silero.flac"
+
+
+@pytest.fixture(scope="module")
+def film_id(live, tmp_path_factory):
+    pytest.importorskip("onnxruntime")
+    from editforge.core.ffmpeg import get_tools
+    d = tmp_path_factory.mktemp("auto")
+    p = d / "The Test Film 2024 1080p.webm"
+    # 90 s: talking (blue), quiet (green), talking again (red, then grey); a scene change every 30 s
+    subprocess.run([get_tools().ffmpeg, "-v", "error", "-y",
+                    "-f", "lavfi", "-i", "color=c=blue:s=320x180:r=25:d=30", "-f", "lavfi", "-i", "color=c=green:s=320x180:r=25:d=30",
+                    "-f", "lavfi", "-i", "color=c=red:s=320x180:r=25:d=15", "-f", "lavfi", "-i", "color=c=gray:s=320x180:r=25:d=15",
+                    "-i", str(SPEECH), "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono",
+                    "-filter_complex", "[0][1][2][3]concat=n=4:v=1[v];[4]aresample=48000,aformat=channel_layouts=mono,asplit[s1][s2];"
+                    "[5]atrim=0:30[q];[s1][q][s2]concat=n=3:v=0:a=1[a]",
+                    "-map", "[v]", "-map", "[a]", "-t", "90", "-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8",
+                    "-pix_fmt", "yuv420p", "-c:a", "libopus", str(p)], check=True)
+    return live.upload(str(p))
+
+
+def wait_done(live, rid, timeout=240):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        runs = {r["id"]: r for r in live.call("GET", "/api/auto")["runs"]}
+        if runs[rid]["state"] not in ("running", "waiting"):
+            return runs[rid]
+        time.sleep(1)
+    raise AssertionError("the automation did not finish")
+
+
+def test_automation_from_home_to_the_edit_page(live, page, film_id):
+    page.goto(f"{live.base}/?phase=auto")
+    page.wait_for_selector(".phase.on >> text=Automation")
+    page.wait_for_selector("text=No automations yet.")
+    # New automation: the dialog after the movie is chosen
+    page.evaluate("(id) => { newAuto({ id, name: 'The Test Film 2024 1080p.webm' }); }", film_id)     # not awaited: the dialog stays open
+    page.wait_for_selector(".dialog >> text=New automation")
+    page.locator(".dialog button", has_text="2").first.click()                       # 2 shorts
+    page.locator(".dialog button", has_text="0:45").click()
+    page.locator(".dialog button", has_text="Start").click()
+    page.wait_for_selector(".auto-run")
+    rid = live.call("GET", "/api/auto")["runs"][0]["id"]
+    run = wait_done(live, rid)
+    assert run["state"] == "done", run.get("error")
+    assert run["settings"] == {"shorts": 2, "length": 45, "versions": "both"}
+    assert run["name"] == "The Test Film 2024"                                              # the title comes from the file name
+    assert [s["state"] for s in run["steps"]] == ["done"] * 4
+    assert run["shorts"] and all(len(s["versions"]) == 2 for s in run["shorts"])
+    # the page shows it as ready, with every step ticked, without a reload
+    page.wait_for_selector(".auto-run .pill >> text=Ready to check", timeout=15000)
+    assert page.locator(".auto-step.done").count() == 4
+    # the quiet middle (30..60 s) is left out of every version
+    for s in run["shorts"]:
+        for v in s["versions"]:
+            proj = live.call("GET", f"/api/projects/{v['id']}")["project"]
+            quiet = sum(max(0, min(p["end"], 60) - max(p["start"], 30)) for p in proj["pieces"] if not p["off"])
+            assert quiet < 2.5, (v["name"], quiet)
+            assert proj.get("stage") == "edit" and proj.get("rule", {}).get("scenes") and proj["rule"].get("thin")
+    # nothing was rendered
+    assert not any(j for j in live.state.store.list(200) if j.get("options", {}).get("project_id") in {v["id"] for s in run["shorts"] for v in s["versions"]})
+    # they are not in the Edit list
+    page.click(".phase >> text=Edit")
+    names = page.locator("#grid").inner_text()
+    assert "The Test Film" not in names
+    # a version opens in the Edit page with its sections
+    page.click(".phase >> text=Automation")
+    page.locator(".auto-short button", has_text="Odd").first.click()
+    page.wait_for_function("() => typeof S !== 'undefined' && S.proj && S.info && document.querySelector('#laneV > *')", timeout=30000)
+    assert page.evaluate("() => S.proj.pieces.filter((p) => !p.off).length") > 3
+    assert not page.errors, page.errors
+
+
+def test_stop_again_and_delete(live, page, film_id):
+    rid = live.call("POST", "/api/auto", {"source": film_id, "settings": {"shorts": 1, "length": 45, "versions": "odd"}})["run"]["id"]
+    live.call("POST", f"/api/auto/{rid}/stop", {})
+    run = wait_done(live, rid)
+    assert run["state"] == "stopped" and run["error"]
+    new = live.call("POST", f"/api/auto/{rid}/again", {})["run"]["id"]
+    run = wait_done(live, new)
+    assert run["state"] == "done" and len(run["shorts"][0]["versions"]) == 1
+    made = [run["shorts"][0]["clip"]] + [v["id"] for v in run["shorts"][0]["versions"]]
+    page.goto(f"{live.base}/?phase=auto")
+    page.wait_for_selector(".auto-run")
+    n = page.locator(".auto-run").count()
+    card = page.locator(".auto-run", has_text="Odd only").filter(has_text="Ready to check").first
+    card.locator("button[title^='Delete']").click()
+    page.locator(".dialog button", has_text="Delete").click()
+    page.wait_for_function("(n) => document.querySelectorAll('.auto-run').length === n - 1", arg=n)
+    projs = {p["id"]: p for p in live.call("GET", "/api/projects")["projects"]}
+    for pid in made:                                                   # in the trash of Edit, where they can be restored
+        assert projs[pid]["trashed"] and not projs[pid]["auto"]
+    assert not page.errors, page.errors

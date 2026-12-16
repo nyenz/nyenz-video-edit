@@ -209,6 +209,8 @@ class AppState:
         self.scenes = clip_mod.SceneFinder(self.home / "scenes", self.fingerprint, read_from=self._quick_copy, on_done=self._scenes_done,
                                             home=self.home)
         self.recipes_file = self.home / "recipes.json"
+        from .. import automation as auto_mod
+        self.auto = auto_mod.Runs(self)               # Automation: shorts out of a movie, Clips and Edit done for you
         self._fp_cache: Dict[Tuple[str, int, int], str] = {}
         self._thumb_slots = threading.Semaphore(3)
         self._lock = threading.Lock()
@@ -1132,7 +1134,7 @@ class AppState:
                             "length": round(project_mod.step_length(project_mod.clean_project(d, 1e9)["pieces"]), 3),
                             "steps": len(d.get("steps") or []), "has_video": bool(src.get("has_video", True)),
                             "stage": d.get("stage") if d.get("stage") in project_mod.STAGES else "edit",
-                            "parent": str(d.get("parent") or ""), "version": str(d.get("version") or ""),
+                            "parent": str(d.get("parent") or ""), "version": str(d.get("version") or ""), "auto": str(d.get("auto") or ""),
                             "linked": str(d["source"]).startswith("l/"), "where": self.link_path(str(d["source"])) or path,
                             "task": self.task_of(d) if (d.get("task") or d.get("task_done")) else {"state": "none"},
                             "thumb_at": _thumb_time(pieces, dur), "done": project_mod.step_flags(d)})
@@ -1313,6 +1315,7 @@ class AppState:
         proj = self.load_project(pid)
         new = dict(proj, id=uuid.uuid4().hex[:12], name=(str(proj.get("name") or "Project")[:74] + " copy"), created=time.time(),
                    updated=time.time(), opened=time.time(), trashed=0)
+        new.pop("auto", None)                                # a copy is your own: it shows in Edit
         atomic_write_json(self.project_path(new["id"]), new)
         return new
 
@@ -1693,6 +1696,7 @@ class AppState:
             st = steps[step - 1]
             new.update(pieces=st.get("pieces") or [], rule=st.get("rule"), steps=steps[:step - 1])
         new["name"] = (str(proj.get("name") or "Project")[:66] + f" from step {step}")
+        new.pop("auto", None)
         atomic_write_json(self.project_path(new["id"]), new)
         return new
 
@@ -2188,6 +2192,10 @@ class Handler(BaseHTTPRequestHandler):
                 if self._guard() is None:
                     return
                 self._json({"clipsets": self.state.list_clipsets()})
+            elif path == "/api/auto":
+                if self._guard() is None:
+                    return
+                self._json({"runs": self.state.auto.view()})
             elif re.fullmatch(rf"/api/clipsets/{clip_mod.CLIPSET_ID}", path):
                 if self._guard() is None:
                     return
@@ -2388,6 +2396,20 @@ class Handler(BaseHTTPRequestHandler):
                 if data is None:
                     return
                 self._json(self._new_clipset(data), 201)
+            elif path == "/api/auto":
+                data = self._read_json()
+                if data is None:
+                    return
+                self._json({"run": self.state.auto.start(str(data.get("source") or ""), data.get("settings"), str(data.get("name") or ""))}, 201)
+            elif re.fullmatch(r"/api/auto/[0-9a-f]{12}/(stop|again|delete)", path):
+                data = self._read_json()
+                if data is None:
+                    return
+                rid, act = path.split("/")[3], path.split("/")[4]
+                if act == "delete":
+                    self._json({"deleted": self.state.auto.delete(rid)})
+                else:
+                    self._json({"run": getattr(self.state.auto, act)(rid)})
             elif re.fullmatch(rf"/api/clipsets/{clip_mod.CLIPSET_ID}/(rename|trash|restore|make|free)", path):
                 data = self._read_json()
                 if data is None:

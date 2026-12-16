@@ -1002,7 +1002,7 @@ def clean_project(raw: Any, duration: float) -> Dict[str, Any]:
 
 STAGES = ("edit", "final", "studio")      # studio: outside the pipeline, any video, every tool
 _PARENT = re.compile(r"^[0-9a-f]{12}$")
-META_KEYS = ("stage", "parent", "version", "task", "task_done")     # task: work the app does for it in the background
+META_KEYS = ("stage", "parent", "version", "task", "task_done", "auto")   # auto: made by this Automation run     # task: work the app does for it in the background
 
 
 def clean_meta(raw: Any) -> Dict[str, str]:
