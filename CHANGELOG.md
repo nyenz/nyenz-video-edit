@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.42.1 — Stop anything in Activity; Automation has a trash (restore with its projects)
+* **Activity: everything that works can be stopped.** "Finding scenes" now has **Stop** (before, only scenes for an
+  Edit project could be stopped), and "Making a light copy" has **Pause** (the parts already made are kept; it carries
+  on when you open that video again, and until then the original plays). Automations show in Activity too, with
+  their step, percent, Stop, and a link to them.
+* **Automation has a trash.** Delete moves a run to the trash of Automation *with the projects it made*; **Restore**
+  brings both back. **Delete forever** removes the run; its projects then wait in the trash of Edit.
+  A run that is still working is stopped first (you are asked).
+* **Fixed:** a light copy that crashed in an unexpected way stayed "running" for ever; it now shows as failed.
+* **Fixed (data safety):** Edit's "Empty trash" could delete projects of an automation that were not shown in that
+  trash. It now only empties what it shows.
+* Note: runs deleted in 1.41/1.42.0 are gone, but their projects are in the trash of **Edit**, where you can restore them.
+
 ## 1.42.0 — Automation: from your own clips, length ranges, the movie's type, faster scenes, exact progress
 * **Start from your own clips.** New automation now asks: *A movie* or *My clips*. With My clips you tick clips you made
   in the app (Made clips) or add videos from your computer; each clip becomes one short, and the Edit steps run on it.

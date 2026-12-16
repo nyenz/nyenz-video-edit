@@ -1036,7 +1036,8 @@ class AppState:
             cs = next((c for c in sets.values() if self._fp_of(str(c.get("source") or "")) == self.fingerprint(src)), None)
             items.append({"kind": "scenes", "title": cs.get("name") if cs else j.get("name"), "what": "Finding scenes" if j["state"] == "running" else "Waiting to find scenes",
                           "state": j["state"], "progress": j.get("progress", 0.0), "since": j.get("since", 0),
-                          "link": "/clips?c=" + cs["id"] if cs else ""})
+                          "link": "/clips?c=" + cs["id"] if cs else "", "stop": "/api/activity/stop/scenes/" + self.fingerprint(src),
+                          "stop_tip": "Stop finding scenes in this video. You can find them again later (Find scenes, or Separate scenes)."})
         groups: Dict[str, Dict[str, Any]] = {}
         for job in self.store.list(300):
             opts = job.get("options") if isinstance(job.get("options"), dict) else {}
@@ -1073,11 +1074,25 @@ class AppState:
             items.append({"kind": "clips", "title": str((cs or {}).get("name") or "Clips"), "state": "running" if busy else ("failed" if g["failed"] else "done"),
                           "what": (f"Making clips · {g['done']} of {g['n']} made" if busy else f"{g['done']} clips made" + (f", {g['failed']} failed" if g["failed"] else "")),
                           "progress": g["progress"] / max(1, g["n"]), "since": g["since"], "link": "/clips?c=" + cid if cs else "/?phase=made"})
-        with self.previews._lock:
-            prev = [(k, dict(v)) for k, v in self.previews._jobs.items() if v.get("state") == "running"]
-        for k, v in prev:
+        for k, v in self.previews.running():
             items.append({"kind": "copy", "title": str(v.get("name") or "A video"), "what": "Making a light copy for smooth playing", "state": "running",
-                          "progress": float(v.get("progress") or 0), "since": float(v.get("since") or 0), "link": ""})
+                          "progress": float(v.get("progress") or 0), "since": float(v.get("since") or 0), "link": "",
+                          "stop": "/api/activity/stop/copy/" + k, "stop_label": "Pause",
+                          "stop_tip": "Pause it. The parts already made are kept; it carries on when you open this video again (until then it plays the original)."})
+        for r in self.auto.all():                          # Automation runs
+            if r.get("trashed"):
+                continue
+            if r.get("state") in ("running", "waiting"):
+                f, _eta = self.auto.progress(r)
+                cur = next((s_ for s_ in r.get("steps") or [] if s_.get("state") == "running"), None)
+                items.append({"kind": "auto", "title": str(r.get("name") or "Automation"), "state": "running" if r["state"] == "running" else "queued",
+                              "what": ("Automation · " + cur["name"]) if cur else "Automation · waiting", "progress": f,
+                              "since": float(r.get("started") or r.get("created") or 0), "link": "/?phase=auto",
+                              "stop": "/api/auto/" + r["id"] + "/stop", "stop_tip": "Stop this automation. What it made so far is kept."})
+            elif r.get("state") in ("done", "failed") and now - float(r.get("ended") or 0) < 900:
+                items.append({"kind": "auto", "title": str(r.get("name") or "Automation"), "state": r["state"],
+                              "what": "Automation ready to check" if r["state"] == "done" else "Automation failed: " + str(r.get("error") or "")[:120],
+                              "progress": 1.0, "since": float(r.get("ended") or 0), "link": "/?phase=auto"})
         for rp, rj in list(getattr(self, "resplits", {}).items()):
             if rj["state"] == "running" or now - float(rj.get("when") or 0) < 900:
                 st_r = self.resplit_status(rp)
@@ -2326,7 +2341,7 @@ class Handler(BaseHTTPRequestHandler):
                 freed = 0
                 n = 0
                 for d in self.state.list_projects():
-                    if d["trashed"]:
+                    if d["trashed"] and not d.get("auto"):          # an automation's projects go with it (its own trash)
                         self.state.freed = 0
                         n += self.state.delete_project(d["id"])
                         freed += self.state.freed
@@ -2403,13 +2418,28 @@ class Handler(BaseHTTPRequestHandler):
                 srcs = data.get("sources") if isinstance(data.get("sources"), list) else None
                 self._json({"run": self.state.auto.start(str(data.get("source") or ""), data.get("settings"), str(data.get("name") or ""),
                                                          [str(x) for x in srcs] if srcs else None)}, 201)
-            elif re.fullmatch(r"/api/auto/[0-9a-f]{12}/(stop|again|delete)", path):
+            elif re.fullmatch(r"/api/activity/stop/(scenes|copy)/[0-9A-Za-z._-]{4,120}", path):
+                if self._read_json() is None:
+                    return
+                kind, key = path.split("/")[4], path.split("/")[5]
+                done = False
+                if kind == "copy":
+                    done = self.state.previews.stop(key)
+                else:
+                    for j in self.state.scenes.jobs():
+                        try:
+                            if self.state.fingerprint(str(j.get("src") or "")) == key:
+                                done = self.state.scenes.stop(str(j["src"])) or done
+                        except OSError:
+                            continue
+                self._json({"stopped": bool(done)})
+            elif re.fullmatch(r"/api/auto/[0-9a-f]{12}/(stop|again|delete|restore|purge)", path):
                 data = self._read_json()
                 if data is None:
                     return
                 rid, act = path.split("/")[3], path.split("/")[4]
-                if act == "delete":
-                    self._json({"deleted": self.state.auto.delete(rid)})
+                if act in ("delete", "restore", "purge"):
+                    self._json({act: getattr(self.state.auto, act)(rid)})
                 else:
                     self._json({"run": getattr(self.state.auto, act)(rid)})
             elif re.fullmatch(rf"/api/clipsets/{clip_mod.CLIPSET_ID}/(rename|trash|restore|make|free)", path):

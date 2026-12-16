@@ -711,7 +711,7 @@ function activityButton() {
     el("span", { class: "act-bar", hidden: true }, el("i")));
   return b;
 }
-const ACT_ICON = { scenes: "layers", clips: "scissors", export: "download", copy: "film", split: "music" };
+const ACT_ICON = { scenes: "layers", clips: "scissors", export: "download", copy: "film", split: "music", auto: "pulse" };
 const Activity = {
   items: [], busy: 0, visible: false, timer: null, seen: null, n: 0,
   key(i) { return i.kind + "|" + (i.link || "") + "|" + i.title; },
@@ -757,7 +757,8 @@ const Activity = {
     if (going) { const bar = el("div", { class: "prog" + (i.state === "queued" ? " wait" : "") }, el("i")); bar.firstChild.style.width = (i.state === "queued" ? 0 : pct) + "%"; node.append(bar); }
     const acts = el("div", { class: "btns" });
     if (i.link) acts.append(el("a", { class: "btn sm" + (i.state === "done" ? " primary" : ""), href: i.link }, icon("chevr", "s"), el("span", { text: "Open" })));
-    if (going && i.stop) acts.append(btn("Stop", { icon: "x", cls: "sm ghost", onclick: async (e) => { e.stopPropagation(); await api(i.stop, { method: "POST", json: {} }).catch((er) => toast(errText(er), true)); this.refresh(); } }));
+    if (going && i.stop) acts.append(btn(i.stop_label || "Stop", { icon: i.stop_label === "Pause" ? "pause" : "x", cls: "sm ghost", title: i.stop_tip || "",
+      onclick: async (e) => { e.stopPropagation(); await api(i.stop, { method: "POST", json: {} }).then(() => toast(i.stop_label === "Pause" ? "Paused." : "Stopped.")).catch((er) => toast(errText(er), true)); this.refresh(); if (typeof loadAll === "function" && location.pathname === "/") loadAll(); } }));
     if (going && i.job) acts.append(btn("Stop", { icon: "x", cls: "sm ghost", onclick: async (e) => { e.stopPropagation(); await api("/api/jobs/" + i.job + "/cancel", { method: "POST", json: {} }); this.refresh(); } }));
     if (acts.childNodes.length) node.append(acts);
     if (i.link) node.addEventListener("click", (e) => { if (!e.target.closest("button, a")) location.href = i.link; });

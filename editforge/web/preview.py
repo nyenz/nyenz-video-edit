@@ -28,6 +28,16 @@ PREVIEW_HEIGHT = 480
 STRIP_HEIGHT = 96            # the timeline pictures: one per second of the video, made in the same pass as the light copy
 
 
+class _Either:
+    """Set when the app closes (all copies stop) or when this one copy is stopped from Activity."""
+
+    def __init__(self, a: threading.Event, b: threading.Event):
+        self.a, self.b = a, b
+
+    def is_set(self) -> bool:
+        return self.a.is_set() or self.b.is_set()
+
+
 class PreviewMaker:
     """Makes preview copies in background threads and remembers their progress."""
 
@@ -81,8 +91,10 @@ class PreviewMaker:
         with self._lock:
             if self._jobs.get(str(out), {}).get("state") == "running":
                 return dict(self._jobs[str(out)])
-            self._jobs[str(out)] = {"state": "running", "progress": 0.0, "error": "", "name": Path(source).name, "since": time.time()}
-        threading.Thread(target=self._both, args=(source, out, info.duration, info.has_audio, quick), name="editforge-preview", daemon=True).start()
+            stop = threading.Event()
+            self._jobs[str(out)] = {"state": "running", "progress": 0.0, "error": "", "name": Path(source).name, "since": time.time(), "stop": stop}
+        threading.Thread(target=self._both, args=(source, out, info.duration, info.has_audio, quick, _Either(self._cancel, stop)),
+                         name="editforge-preview", daemon=True).start()
         return {"state": "running", "progress": 0.0, "error": ""}
 
     # ---- the picture strip: <fingerprint>_s000000.jpg = second 0, _s000001.jpg = second 1 ...
@@ -146,16 +158,41 @@ class PreviewMaker:
 
     def _set(self, out: Path, **fields: Any) -> None:
         with self._lock:
-            self._jobs.setdefault(str(out), {"state": "running", "progress": 0.0, "error": ""}).update(fields)
+            job = self._jobs.setdefault(str(out), {"state": "running", "progress": 0.0, "error": ""})
+            if job.get("state") == "stopped" and fields.get("state") == "failed":
+                return                                   # stopped from Activity: that is not a failure
+            job.update(fields)
 
-    def _both(self, source: str, out: Path, duration: float, has_audio: bool, quick: bool) -> None:
+    def running(self) -> list:
+        """(key, job) of every light copy being made, for Activity. The key is the copy's file name."""
+        with self._lock:
+            return [(Path(k).name, {kk: vv for kk, vv in v.items() if kk != "stop"}) for k, v in self._jobs.items() if v.get("state") == "running"]
+
+    def stop(self, key: str) -> bool:
+        """Stop (pause) one light copy. The 2-minute parts already made are kept: it carries on from there next time."""
+        with self._lock:
+            for k, v in self._jobs.items():
+                if Path(k).name == key and v.get("state") == "running":
+                    if v.get("stop") is not None:
+                        v["stop"].set()
+                    v["state"] = "stopped"
+                    return True
+        return False
+
+    def _both(self, source: str, out: Path, duration: float, has_audio: bool, quick: bool, ev: Any = None) -> None:
+        try:
+            self._both_work(source, out, duration, has_audio, quick, ev or self._cancel)
+        except Exception as exc:  # noqa: BLE001 - never leave it 'running' for ever: show the failure
+            self._set(out, state="failed", error=str(exc)[:300])
+
+    def _both_work(self, source: str, out: Path, duration: float, has_audio: bool, quick: bool, ev: Any) -> None:
         q = self.quick_path_for(source)
         if quick and not (q.is_file() and q.stat().st_size > 0):
             part = str(q) + ".part"
             args = ["-y", "-i", source, "-map", "0:v:0", "-c:v", "copy"]
             args += ["-map", "0:a:0", "-c:a", "aac", "-b:a", "192k", "-ac", "2"] if has_audio else ["-an"]
             try:
-                res = run_ffmpeg(args + ["-f", "mp4", part], cancel=self._cancel, low_priority=True)
+                res = run_ffmpeg(args + ["-f", "mp4", part], cancel=ev, low_priority=True)
                 if res.ok:
                     os.replace(part, q)
             except Exception:  # noqa: BLE001 - the light copy below is still made
@@ -166,7 +203,9 @@ class PreviewMaker:
                         os.remove(part)
                     except OSError:
                         pass
-        self._make(source, out, duration, has_audio)
+        if ev.is_set():
+            return
+        self._make(source, out, duration, has_audio, ev)
         if out.is_file():
             try:
                 q.unlink()                     # the light copy replaces the quick copy (saves disk space)
@@ -175,10 +214,11 @@ class PreviewMaker:
 
     SEG = 120.0                 # a long video's light copy is made in parts of 2 minutes, each kept as it is done
 
-    def _make(self, source: str, out: Path, duration: float, has_audio: bool) -> None:
+    def _make(self, source: str, out: Path, duration: float, has_audio: bool, ev: Any = None) -> None:
+        ev = ev or self._cancel
         if duration > self.SEG * 4:
             try:
-                self._make_in_parts(source, out, duration, has_audio)
+                self._make_in_parts(source, out, duration, has_audio, ev)
             except Exception as exc:  # never let the thread die silently
                 self._set(out, state="failed", error=str(exc)[:300])
             return
@@ -201,7 +241,7 @@ class PreviewMaker:
             self._set(out, progress=max(0.0, min(0.99, t / max(duration, 0.001))))
 
         try:
-            res = run_ffmpeg(args, on_progress=on_progress, cancel=self._cancel, low_priority=True)
+            res = run_ffmpeg(args, on_progress=on_progress, cancel=ev, low_priority=True)
             if res.ok:
                 os.replace(part, out)
                 if self.strips:
@@ -219,9 +259,10 @@ class PreviewMaker:
                 except OSError:
                     pass
 
-    def _make_in_parts(self, source: str, out: Path, duration: float, has_audio: bool) -> None:
+    def _make_in_parts(self, source: str, out: Path, duration: float, has_audio: bool, ev: Any = None) -> None:
         """A long video: the picture in parts of SEG seconds (each finished part is kept, so after a power cut or a restart
         it goes on from there), the sound in one quick pass, then all joined without making them again."""
+        ev = ev or self._cancel
         import json
         import math
         import shutil
@@ -262,7 +303,7 @@ class PreviewMaker:
                 except ValueError:
                     return
                 self._set(out, progress=max(0.0, min(0.95, 0.9 * (a + t) / max(duration, 0.001))))
-            res = run_ffmpeg(args, on_progress=on_progress, cancel=self._cancel, low_priority=True)
+            res = run_ffmpeg(args, on_progress=on_progress, cancel=ev, low_priority=True)
             if not res.ok:
                 if os.path.exists(part):
                     os.remove(part)
@@ -273,7 +314,7 @@ class PreviewMaker:
         audio = d / "sound.m4a"
         if has_audio and not (audio.is_file() and audio.stat().st_size > 0):
             res = run_ffmpeg(["-y", "-i", source, "-map", "0:a:0", "-vn", "-c:a", "aac", "-b:a", "96k", "-ac", "2", "-f", "mp4", str(audio) + ".part"],
-                             cancel=self._cancel, low_priority=True)
+                             cancel=ev, low_priority=True)
             if not res.ok:
                 message, fix = friendly_ffmpeg_error(res.stderr_tail, res.returncode)
                 self._set(out, state="failed", error=f"{message} {fix}".strip())
@@ -285,7 +326,7 @@ class PreviewMaker:
         part = str(out) + ".part"
         args = ["-y", "-f", "concat", "-safe", "0", "-i", str(lst)] + (["-i", str(audio)] if has_audio else [])
         args += ["-map", "0:v:0"] + (["-map", "1:a:0"] if has_audio else []) + ["-c", "copy", "-movflags", "+faststart", "-f", "mp4", part]
-        res = run_ffmpeg(args, cancel=self._cancel, low_priority=True)
+        res = run_ffmpeg(args, cancel=ev, low_priority=True)
         if not res.ok:
             if os.path.exists(part):
                 os.remove(part)
