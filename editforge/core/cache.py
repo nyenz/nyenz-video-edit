@@ -21,6 +21,20 @@ def home_dir() -> Path:
     return path
 
 
+def _replace(tmp: str, path: Path, tries: int = 12) -> None:
+    """os.replace, tried again for a moment when Windows says 'Access is denied': that happens while another part of the
+    app (or a virus scanner) has the file open to read it, and it lets go within milliseconds."""
+    import time
+    for k in range(tries):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if k == tries - 1:
+                raise
+            time.sleep(0.02 * (k + 1))
+
+
 def atomic_write_bytes(path: Path, data: bytes) -> None:
     """Write a file so that readers never see a half-written file."""
     path = Path(path)
@@ -31,7 +45,7 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, path)
+        _replace(tmp, path)
     except BaseException:
         try:
             os.unlink(tmp)
