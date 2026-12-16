@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.41.1 — Automation no longer fails with 'Access is denied' on Windows
+* **Fixed:** an automation could fail at "Find the scenes" with "[WinError 5] Access is denied". It saved its progress
+  to a file every second while the Home page read that same file, and Windows does not let a file be replaced while
+  it is being read. Runs now live in memory (the page reads them from there), and a progress save that is blocked is
+  simply tried next time.
+* **Every save in the app** now tries again for a moment when Windows says "Access is denied" (another part of the app
+  or a virus scanner holding the file), instead of failing.
+
 ## 1.41.0 — Automation: shorts out of a movie, Clips and Edit done for you
 * **New: Automation** (Home, between Final and Studio). Choose a movie, how many shorts and how long each, and press Start.
   The app then, by itself:

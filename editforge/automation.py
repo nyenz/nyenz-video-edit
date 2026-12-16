@@ -288,14 +288,20 @@ class Runs:
         self._lock = threading.Lock()                     # one run at a time (looking at a movie uses the whole computer)
         self._file_lock = threading.RLock()
         self._cancel: Dict[str, threading.Event] = {}
-        for f in self.folder.glob("*.json"):              # the app was closed while a run was working
+        # Runs live in memory: the page reads them from here, never from the files while they are being saved
+        # (on Windows, saving a file another thread is reading fails with 'Access is denied').
+        self._mem: Dict[str, Dict[str, Any]] = {}
+        for f in self.folder.glob("*.json"):
             try:
                 d = json.loads(f.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
-            if d.get("state") in ("running", "waiting"):
+            if not isinstance(d, dict) or not re.fullmatch(RUN_ID, str(d.get("id") or "")):
+                continue
+            self._mem[d["id"]] = d
+            if d.get("state") in ("running", "waiting"):          # the app was closed while it was working
                 d.update(state="stopped", error="The app was closed while this was working. Press Run again.", ended=time.time())
-                self._write(d)
+                self._write(d, must=False)
 
     # -- files
     def path(self, rid: str) -> Path:
@@ -303,16 +309,24 @@ class Runs:
             raise EditForgeError("That automation id is not valid.", "Open it from Home.")
         return self.folder / f"{rid}.json"
 
-    def _write(self, d: Dict[str, Any]) -> None:
+    def _write(self, d: Dict[str, Any], must: bool = True) -> None:
+        """Keep it in memory, and save it. A save of progress only (must=False) that fails is tried again next time."""
         from .core.cache import atomic_write_json
         with self._file_lock:
-            atomic_write_json(self.path(d["id"]), d)
+            self._mem[d["id"]] = json.loads(json.dumps(d))
+            try:
+                atomic_write_json(self.path(d["id"]), d)
+            except OSError:
+                if must:
+                    raise
 
     def load(self, rid: str) -> Dict[str, Any]:
-        try:
-            return json.loads(self.path(rid).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            raise EditForgeError("I can't find that automation any more.", "Start a new one.")
+        self.path(rid)                                   # checks the id
+        with self._file_lock:
+            d = self._mem.get(rid)
+            if d is None:
+                raise EditForgeError("I can't find that automation any more.", "Start a new one.")
+            return json.loads(json.dumps(d))
 
     def _update(self, rid: str, **fields: Any) -> Dict[str, Any]:
         with self._file_lock:
@@ -327,15 +341,11 @@ class Runs:
             for s in d["steps"]:
                 if s["key"] == key:
                     s.update(fields)
-            self._write(d)
+            self._write(d, must="state" in fields)
 
     def all(self) -> List[Dict[str, Any]]:
-        out = []
-        for f in self.folder.glob("*.json"):
-            try:
-                out.append(json.loads(f.read_text(encoding="utf-8")))
-            except (OSError, ValueError):
-                continue
+        with self._file_lock:
+            out = [json.loads(json.dumps(d)) for d in self._mem.values()]
         return sorted(out, key=lambda d: d.get("created", 0), reverse=True)
 
     def view(self) -> List[Dict[str, Any]]:
@@ -412,10 +422,12 @@ class Runs:
             p["trashed"] = p.get("trashed") or time.time()
             from .core.cache import atomic_write_json
             atomic_write_json(st.project_path(pid), p)
-        try:
-            self.path(rid).unlink()
-        except OSError:
-            pass
+        with self._file_lock:
+            self._mem.pop(rid, None)
+            try:
+                self.path(rid).unlink()
+            except OSError:
+                pass
         return True
 
     # -- the work

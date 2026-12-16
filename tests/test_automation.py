@@ -64,3 +64,38 @@ def test_a_short_version_is_never_filled_with_dull_parts():
     odd, _ = P.odd_even([{"start": 0.0, "end": 120.0}])
     fixed, _ = A.make_sense(P.thin_pieces(odd), j, 120.0, target=60.0)          # wants more than the talking gives
     assert all(p["start"] < 32 for p in fixed if not p["off"])
+
+
+def test_a_save_blocked_for_a_moment_is_tried_again(tmp_path, monkeypatch):
+    """Windows: saving a file that another thread is reading fails with 'Access is denied' for a moment."""
+    import os
+    from editforge.core import cache
+    real, calls = os.replace, {"n": 0}
+
+    def flaky(a, b):
+        calls["n"] += 1
+        if calls["n"] <= 3:
+            raise PermissionError(5, "Access is denied")
+        return real(a, b)
+    monkeypatch.setattr(cache.os, "replace", flaky)
+    cache.atomic_write_json(tmp_path / "x.json", {"a": 1})
+    assert (tmp_path / "x.json").read_text().count('"a"') == 1 and calls["n"] == 4
+
+
+def test_a_run_goes_on_when_progress_cannot_be_saved(tmp_path, monkeypatch):
+    """A progress save that keeps failing never stops the run: the page reads the run from memory."""
+    from editforge.core import cache
+
+    class St:
+        home = tmp_path
+    runs = A.Runs(St())
+    d = {"id": "abcdef123456", "name": "x", "state": "running", "created": 1, "shorts": [],
+         "steps": [{"key": k, "name": n, "state": "waiting", "progress": 0.0, "note": ""} for k, n in A.STEPS]}
+    runs._write(d)
+
+    def denied(*a, **k):
+        raise PermissionError(5, "Access is denied")
+    monkeypatch.setattr(cache, "atomic_write_json", denied)
+    runs._step("abcdef123456", "scenes", progress=0.5)                     # no error
+    assert runs.load("abcdef123456")["steps"][1]["progress"] == 0.5        # the page sees it
+    assert runs.all()[0]["id"] == "abcdef123456"
