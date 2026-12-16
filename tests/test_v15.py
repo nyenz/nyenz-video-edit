@@ -96,12 +96,12 @@ def test_quick_copy_plays_first_then_the_light_copy_replaces_it(web, tmp_path, m
     seen = {}
     real_make = pm._make
 
-    def slow_make(source, out, duration, has_audio):
+    def slow_make(source, out, duration, has_audio, *rest):
         q_path = pm.quick_path_for(source)
         seen["quick_ready_before_light"] = q_path.is_file()
         seen["status"] = c.json("GET", f"/api/preview?id={q(fid)}")[1]
         seen["quick_served"] = c.call("GET", f"/media?id={q(fid)}&preview=q")[0]
-        real_make(source, out, duration, has_audio)
+        real_make(source, out, duration, has_audio, *rest)
 
     monkeypatch.setattr(pm, "_make", slow_make)
     assert c.json("POST", "/api/preview", {"input": fid})[0] == 202

@@ -97,13 +97,53 @@ def test_stop_again_and_delete(live, page, film_id):
     page.wait_for_selector(".auto-run")
     n = page.locator(".auto-run").count()
     card = page.locator(".auto-run", has_text="Odd only").filter(has_text="Ready to check").first
-    card.locator("button[title^='Delete']").click()
-    page.locator(".dialog button", has_text="Delete").click()
+    card.locator("button[title^='Move to the trash']").click()
     page.wait_for_function("(n) => document.querySelectorAll('.auto-run').length === n - 1", arg=n)
     projs = {p["id"]: p for p in live.call("GET", "/api/projects")["projects"]}
-    for pid in made:                                                   # in the trash of Edit, where they can be restored
+    for pid in made:                                                   # trashed with the run, still the run's (not in Edit)
+        assert projs[pid]["trashed"] and projs[pid]["auto"] == new
+    # Edit's 'Empty trash' leaves them alone
+    live.call("POST", "/api/trash/empty", {})
+    projs = {p["id"]: p for p in live.call("GET", "/api/projects")["projects"]}
+    assert all(pid in projs for pid in made)
+    # the Automation trash: Restore brings the run and its projects back
+    page.click("#trashBtn")
+    page.wait_for_selector(".auto-run >> text=Restore")
+    page.locator(".auto-run button", has_text="Restore").first.click()
+    page.wait_for_function("() => !H.trash || !document.querySelector('.auto-run')", timeout=10000)
+    page.wait_for_function("(id) => H.runs.some((r) => r.id === id && !r.trashed)", arg=new)
+    projs = {p["id"]: p for p in live.call("GET", "/api/projects")["projects"]}
+    assert all(not projs[pid]["trashed"] for pid in made)
+    run = next(r for r in live.call("GET", "/api/auto")["runs"] if r["id"] == new)
+    assert len(run["shorts"][0]["versions"]) == 1                      # it shows its versions again
+    # Delete forever: the run goes, its projects wait in the trash of Edit
+    live.call("POST", f"/api/auto/{new}/delete", {})
+    page.goto(f"{live.base}/?phase=auto")
+    page.click("#trashBtn")
+    page.locator(".auto-run", has_text="Odd only").locator("button", has_text="Delete forever").first.click()
+    page.locator(".dialog button", has_text="Delete forever").click()
+    page.wait_for_function("(id) => !H.runs.some((r) => r.id === id)", arg=new)
+    projs = {p["id"]: p for p in live.call("GET", "/api/projects")["projects"]}
+    for pid in made:
         assert projs[pid]["trashed"] and not projs[pid]["auto"]
     assert not page.errors, page.errors
+
+
+def test_activity_lists_a_working_automation_with_stop(live, page, film_id):
+    rid = live.call("POST", "/api/auto", {"source": film_id, "settings": {"shorts": 1, "lmin": 45, "lmax": 60}})["run"]["id"]
+    try:
+        items = []
+        for _ in range(40):
+            items = [i for i in live.call("GET", "/api/activity")["items"] if i["kind"] == "auto"]
+            if items:
+                break
+            time.sleep(0.1)
+        assert items and items[0]["link"] == "/?phase=auto"
+        if items[0]["state"] in ("running", "queued"):
+            assert items[0]["stop"] == f"/api/auto/{rid}/stop"
+    finally:
+        live.call("POST", f"/api/auto/{rid}/stop", {})
+        wait_done(live, rid)
 
 
 def test_from_my_own_clips(live, page, film_id):
@@ -143,3 +183,15 @@ def test_progress_shows_percent_and_time_left(live, page):
                 { key: "scenes", name: "Find the scenes in the best parts", state: "running", progress: 0.512, note: "" }] }).innerText""")
     assert "42 %" in txt and "about 4 min left" in txt and "Find the scenes in the best parts · 51 %" in txt and "1:30–2:00" in txt
     assert not page.errors, page.errors
+
+
+def test_activity_can_stop_finding_scenes_and_pause_a_light_copy(live, film_id):
+    src = live.state.resolve_input(film_id)
+    live.state.scenes.stop(src)
+    live.state.scenes.start(src, 90.0, True)
+    items = [i for i in live.call("GET", "/api/activity")["items"] if i["kind"] == "scenes" and i["state"] in ("running", "queued")]
+    if items:                                                        # (a 90 s video can be done before we look)
+        assert items[0]["stop"].startswith("/api/activity/stop/scenes/")
+        assert live.call("POST", items[0]["stop"], {})["stopped"] is True
+        assert live.state.scenes.status(src)["state"] != "running"
+    assert live.call("POST", "/api/activity/stop/copy/nothing-here.480p.mp4", {})["stopped"] is False

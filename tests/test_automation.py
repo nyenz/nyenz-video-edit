@@ -153,3 +153,49 @@ def test_a_range_keeps_anything_inside_it():
     odd, _ = P.odd_even([{"start": 0.0, "end": 120.0}])
     fixed, notes = A.make_sense(P.thin_pieces(odd), j, 120.0, 60.0, 30.0)   # 30..60 s
     assert 30.0 - 1 <= P.step_length(fixed) <= 60.0 + 0.01
+
+
+def test_a_light_copy_can_be_paused_from_activity(tmp_path):
+    """Stopping a light copy is not a failure: it is gone from the list, and it is made again (from its kept parts) later."""
+    import subprocess
+    import time
+    from editforge.core.ffmpeg import get_tools
+    from editforge.web.preview import PreviewMaker
+    v = tmp_path / "v.mp4"
+    subprocess.run([get_tools().ffmpeg, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=30:d=40", "-c:v", "libx264",
+                    "-preset", "ultrafast", str(v)], check=True)
+    pm = PreviewMaker(tmp_path / "prev")
+    pm.start(str(v))
+    key = pm.running()[0][0]
+    assert pm.stop(key)
+    for _ in range(100):
+        if not any(k == key for k, _ in pm.running()):
+            break
+        time.sleep(0.05)
+    time.sleep(1.0)                                                  # the ffmpeg it ran is ended
+    assert pm.status(str(v))["state"] == "none"                     # not 'failed'
+    assert not any(k == key for k, _ in pm.running())
+    pm.start(str(v))                                                 # starts again
+    assert pm.status(str(v))["state"] in ("running", "ready")
+    pm.shutdown()
+
+
+def test_a_light_copy_that_crashes_shows_as_failed(tmp_path, monkeypatch):
+    import subprocess
+    import time
+    from editforge.core.ffmpeg import get_tools
+    from editforge.web.preview import PreviewMaker
+    v = tmp_path / "v.mp4"
+    subprocess.run([get_tools().ffmpeg, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=25:d=2", "-c:v", "libx264",
+                    "-preset", "ultrafast", str(v)], check=True)
+    pm = PreviewMaker(tmp_path / "prev")
+
+    def boom(*a, **k):
+        raise RuntimeError("broken")
+    monkeypatch.setattr(pm, "_make", boom)
+    pm.start(str(v))
+    for _ in range(100):
+        if pm.status(str(v))["state"] != "running":
+            break
+        time.sleep(0.05)
+    assert pm.status(str(v))["state"] == "failed" and "broken" in pm.status(str(v))["error"]

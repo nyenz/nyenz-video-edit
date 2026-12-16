@@ -485,7 +485,7 @@ class Runs:
                 vers = []
                 for vid in s.get("versions") or []:
                     v = projs.get(vid)
-                    if not v or v.get("trashed"):
+                    if not v or (v.get("trashed") and not (d.get("trashed") and v.get("auto_trashed"))):
                         continue
                     pc = project_mod.clean_project(v, 1e9)["pieces"]
                     vers.append({"id": vid, "name": v.get("name"), "version": v.get("version") or "",
@@ -493,10 +493,10 @@ class Runs:
                 if not clip and not vers:
                     continue
                 shorts.append(dict(s, name=(clip or {}).get("name") or s.get("name"), versions=vers,
-                                   clip_ok=bool(clip and not clip.get("trashed"))))
+                                   clip_ok=bool(clip and (not clip.get("trashed") or (d.get("trashed") and clip.get("auto_trashed"))))))
             f, eta = self.progress(d)
             out.append(dict(d, shorts=shorts, settings=clean_settings(d.get("settings")), overall=round(f, 4),
-                            eta=None if eta is None else round(eta), now=time.time()))
+                            eta=None if eta is None else round(eta), now=time.time(), trashed=float(d.get("trashed") or 0)))
         return out
 
     # -- actions
@@ -560,22 +560,66 @@ class Runs:
         name = d.get("name") if d.get("typed") or not d.get("sources") else ""
         return self.start(d["source"], d.get("settings"), str(name or ""), d.get("sources") or None)
 
+    def _projects_of(self, d: Dict[str, Any]) -> List[str]:
+        return [x for s in d.get("shorts") or [] for x in [s.get("clip")] + list(s.get("versions") or []) if x]
+
     def delete(self, rid: str) -> bool:
-        """The run goes; the projects it made go to the trash of Edit (they can be restored there)."""
+        """Into the trash of Automation, with the projects it made (Restore brings both back). It is stopped first."""
+        d = self.load(rid)
+        if d.get("state") in ("running", "waiting"):
+            d = self.stop(rid)
+        st = self.state
+        from .core.cache import atomic_write_json
+        when = time.time()
+        for pid in self._projects_of(d):
+            try:
+                with st._task_lock:
+                    p = st.load_project(pid)
+                    if not p.get("trashed"):
+                        p["trashed"] = when
+                        p["auto_trashed"] = when          # trashed with the run: restored with it
+                        atomic_write_json(st.project_path(pid), p)
+            except EditForgeError:
+                continue
+        self._update(rid, trashed=when)
+        return True
+
+    def restore(self, rid: str) -> bool:
+        """Out of the trash, with the projects that went with it (those you had trashed yourself stay in the trash)."""
+        d = self.load(rid)
+        st = self.state
+        from .core.cache import atomic_write_json
+        for pid in self._projects_of(d):
+            try:
+                with st._task_lock:
+                    p = st.load_project(pid)
+                    if p.get("auto_trashed"):
+                        p["trashed"] = 0
+                        p.pop("auto_trashed", None)
+                        p["auto"] = rid
+                        atomic_write_json(st.project_path(pid), p)
+            except EditForgeError:
+                continue
+        self._update(rid, trashed=0)
+        return True
+
+    def purge(self, rid: str) -> bool:
+        """Gone for good. Its projects stay in the trash of Edit, where they can still be restored."""
         d = self.load(rid)
         if d.get("state") in ("running", "waiting"):
             self.stop(rid)
         st = self.state
-        ids = [x for s in d.get("shorts") or [] for x in [s.get("clip")] + list(s.get("versions") or []) if x]
         from .core.cache import atomic_write_json
-        for pid in ids:
+        for pid in self._projects_of(d):
             try:
-                p = st.load_project(pid)
+                with st._task_lock:
+                    p = st.load_project(pid)
+                    p.pop("auto", None)
+                    p.pop("auto_trashed", None)
+                    p["trashed"] = p.get("trashed") or time.time()
+                    atomic_write_json(st.project_path(pid), p)
             except EditForgeError:
                 continue
-            p.pop("auto", None)
-            p["trashed"] = p.get("trashed") or time.time()
-            atomic_write_json(st.project_path(pid), p)
         with self._file_lock:
             self._mem.pop(rid, None)
             try:

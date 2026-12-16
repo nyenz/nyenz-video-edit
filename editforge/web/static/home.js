@@ -36,7 +36,7 @@ const pageOf = (p) => "/" + stageOf(p) + "?p=" + p.id;
 /** Edit: the edit projects. Final: the final projects, then the videos they made (their results). */
 function itemsOf(phase) {
   return phase === "clips" ? H.clipsets : phase === "edit" ? H.projects.filter((p) => stageOf(p) === "edit" && !p.auto)
-    : phase === "auto" ? H.runs
+    : phase === "auto" ? H.runs.filter((r) => !r.trashed)
     : phase === "studio" ? H.projects.filter((p) => stageOf(p) === "studio")
     : H.projects.filter((p) => stageOf(p) === "final").concat(H.final);
 }
@@ -714,8 +714,14 @@ async function autoClips() {
   } catch (e) { toast(errText(e), true); }
 }
 async function autoDo(r, act) {
-  if (act === "delete" && !(await askYes("Delete '" + r.name + "'? The projects it made go to the trash of Edit, where you can restore them.", "Delete", true))) return;
-  try { await api("/api/auto/" + r.id + "/" + act, { method: "POST", json: {} }); await loadAll(); }
+  if (act === "delete" && (r.state === "running" || r.state === "waiting") && !(await askYes("'" + r.name + "' is still working. Stop it and move it to the trash? You can restore it, with what it made so far.", "Stop and delete", true))) return;
+  if (act === "purge" && !(await askYes("Delete '" + r.name + "' for good? Its projects stay in the trash of Edit, where you can still restore them.", "Delete forever", true))) return;
+  try {
+    await api("/api/auto/" + r.id + "/" + act, { method: "POST", json: {} });
+    if (act === "delete") toast("Moved to the trash. Open Trash to restore it.");
+    if (act === "restore") toast("Restored, with its projects.");
+    await loadAll();
+  }
   catch (e) { toast(errText(e), true); }
 }
 function autoState(r) {
@@ -748,13 +754,17 @@ function autoCard(r) {
       s.state === "running" && busy ? autoBar(s.progress) : null));
   }
   const acts = el("div", { class: "row" });
-  if (busy) acts.append(btn("Stop", { icon: "x", cls: "sm ghost", onclick: () => autoDo(r, "stop") }));
+  if (r.trashed) {
+    acts.append(btn("Restore", { icon: "restore", cls: "sm", title: "Back to Automation, with the projects it made", onclick: () => autoDo(r, "restore") }));
+    acts.append(btn("Delete forever", { icon: "trash", cls: "sm ghost danger", onclick: () => autoDo(r, "purge") }));
+  } else if (busy) acts.append(btn("Stop", { icon: "x", cls: "sm ghost", onclick: () => autoDo(r, "stop") }));
   else acts.append(btn("Run again", { icon: "restore", cls: "sm ghost", title: "The same movie and settings, as a new automation", onclick: () => autoDo(r, "again") }));
-  acts.append(btn("", { icon: "trash", cls: "sm ghost", title: "Delete (its projects go to the trash of Edit)", onclick: () => autoDo(r, "delete") }));
+  if (!r.trashed) acts.append(btn("", { icon: "trash", cls: "sm ghost", title: "Move to the trash (you can restore it with its projects)", onclick: () => autoDo(r, "delete") }));
   const shorts = el("div", { class: "auto-shorts" });
   for (const s of r.shorts) {
     const row = el("div", { class: "auto-short" },
       el("div", { class: "t" }, el("b", { class: "ellip", text: s.name }), el("small", { class: "num", text: r.settings.mode === "clips" ? "Your clip, " + mss(s.end - s.start) + " long" : "From " + mss(s.start) + " to " + mss(s.end) + " of the movie" })));
+    if (r.trashed) { row.append(el("span", { class: "note", text: s.versions.length + " version" + (s.versions.length === 1 ? "" : "s") + " in the trash" })); shorts.append(row); continue; }
     if (s.clip_ok) row.append(btn("Clip", { icon: "scissors", cls: "sm ghost", title: "The whole part of the movie (make other versions from it by hand)", onclick: () => { location.href = "/edit?p=" + s.clip; } }));
     for (const v of s.versions) {
       const n = (s.notes || {})[v.version] || {};
@@ -780,14 +790,19 @@ function renderAuto() {
   $("createRow").hidden = false; $("fromClip").hidden = true;
   $("createTitle").textContent = "New automation";
   $("createLine").textContent = "From a movie (the app picks the best parts) or from your own clips. It does Clips and Edit for you; nothing is rendered: you check each short.";
-  $("projTitle").hidden = false; $("projTitle").textContent = "Automations";
-  $("trashBtn").hidden = true; $("emptyTrash").hidden = true;
-  const q = H.q.toLowerCase(), list = H.runs.filter((r) => !q || r.name.toLowerCase().includes(q) || r.movie.toLowerCase().includes(q));
+  const trashN = H.runs.filter((r) => r.trashed).length;
+  if (!trashN && H.trash) H.trash = false;
+  $("projTitle").hidden = false; $("projTitle").textContent = H.trash ? "Trash" : "Automations";
+  $("trashBtn").hidden = !trashN; $("emptyTrash").hidden = true;
+  $("trashCount").textContent = String(trashN); $("trashCount").hidden = !trashN || H.trash;
+  $("trashBtn").classList.toggle("on", H.trash);
+  $("trashLabel").textContent = H.trash ? "Back to automations" : "Trash";
+  const q = H.q.toLowerCase(), list = H.runs.filter((r) => !!r.trashed === H.trash && (!q || r.name.toLowerCase().includes(q) || r.movie.toLowerCase().includes(q)));
   $("projCount").textContent = list.length ? String(list.length) : "";
   const grid = $("grid"); grid.className = "auto-list"; grid.replaceChildren();
   if (!list.length) {
-    grid.append(el("div", { class: "proj-empty" }, icon("pulse", "l"), el("b", { text: H.q ? "Nothing matches '" + H.q + "'." : "No automations yet." }),
-      el("span", { class: "hint", text: H.q ? "" : "Press New automation and choose a movie." })));
+    grid.append(el("div", { class: "proj-empty" }, icon(H.trash ? "trash" : "pulse", "l"), el("b", { text: H.q ? "Nothing matches '" + H.q + "'." : H.trash ? "The trash is empty." : "No automations yet." }),
+      el("span", { class: "hint", text: H.q || H.trash ? "" : "Press New automation: start from a movie or from your own clips." })));
   }
   for (const r of list) grid.append(autoCard(r));
   clearTimeout(H.autoTimer);
