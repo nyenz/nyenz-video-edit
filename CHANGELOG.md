@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.41.0 — Automation: shorts out of a movie, Clips and Edit done for you
+* **New: Automation** (Home, between Final and Studio). Choose a movie, how many shorts and how long each, and press Start.
+  The app then, by itself:
+  1. listens to the whole movie (talking, loudness) and looks at how much the picture moves;
+  2. finds the scenes (the same finder as Separate scenes);
+  3. chooses the best parts (most talking, loud moments and action; never the end credits), each starting on a scene cut;
+  4. makes a clip project for each part, its Odd and Even versions, removes every 4th second, then **makes it make
+     sense**: removed seconds where someone talks or something big happens come back, dull seconds (nobody talks, quiet,
+     still) go, sentences cut at an edge are finished, and each version is fitted to the length you chose (a short is
+     left shorter rather than filled with dull parts); last, the scenes are separated.
+* **Nothing is rendered.** Each short shows its Clip, Odd and Even buttons: open one, play it, change anything, then
+  send it to Final as usual. The projects it made are kept under Automation, not in the Edit list.
+* It goes on when you leave the page. Stop, Run again and Delete (its projects go to the trash of Edit) are on each one.
+  A failed step is shown with its reason.
+* Everything runs on your computer (the speech model already in the app): no outside service.
+* Home: the five tabs fit in one row; Automation is in the left bar too.
+
 ## 1.40.7 — tracking that follows your choice, Finish the sentences, every cut on a beat
 * **Tracking follows who you put the frame on.** Move the 9:16 frame onto someone, then Track: it follows that one (it
   used to jump to whoever stood out most, so it looked like a plain zoom). It never zooms more than you chose: only

@@ -5,9 +5,10 @@ const PHASES = [
   ["clips", "Clips", "scissors", "Take clips out of a movie"],
   ["edit", "Edit", "layers", "Versions, sections and scenes"],
   ["final", "Final", "check", "Sound, picture and export"],
+  ["auto", "Automation", "pulse", "Shorts, made for you"],
   ["studio", "Studio", "sparkles", "Any video, every tool"],
 ];
-const H = { phase: "clips", clipsets: [], projects: [], final: [], library: [], trash: false, view: "grid", q: "", sub: "projects", lib: "all",
+const H = { phase: "clips", clipsets: [], projects: [], runs: [], final: [], library: [], trash: false, view: "grid", q: "", sub: "projects", lib: "all",
   pick: new Set(), anchor: "" };                // pick: cards chosen together (Ctrl / Shift + click)
 try {
   if (localStorage.getItem("ef.home.sub") === "made") H.sub = "made";
@@ -23,8 +24,9 @@ try {
 // ------------------------------------------------------------------ loading
 async function loadAll() {
   try {
-    const [a, b, c, d, e] = await Promise.all([api("/api/clipsets"), api("/api/projects"), api("/api/final"), api("/api/clips/library"), api("/api/cleanup")]);
-    H.clipsets = a.clipsets; H.projects = b.projects; H.final = c.videos; H.library = d.clips; H.tidy = e.items;
+    const [a, b, c, d, e, f] = await Promise.all([api("/api/clipsets"), api("/api/projects"), api("/api/final"), api("/api/clips/library"), api("/api/cleanup"),
+      api("/api/auto").catch(() => ({ runs: [] }))]);
+    H.clipsets = a.clipsets; H.projects = b.projects; H.final = c.videos; H.library = d.clips; H.tidy = e.items; H.runs = f.runs;
   } catch (e) { toast(errText(e), true); return; }
   render(); paintTidy();
 }
@@ -33,7 +35,8 @@ const stageOf = (p) => (p.stage === "final" || p.stage === "studio" ? p.stage : 
 const pageOf = (p) => "/" + stageOf(p) + "?p=" + p.id;
 /** Edit: the edit projects. Final: the final projects, then the videos they made (their results). */
 function itemsOf(phase) {
-  return phase === "clips" ? H.clipsets : phase === "edit" ? H.projects.filter((p) => stageOf(p) === "edit")
+  return phase === "clips" ? H.clipsets : phase === "edit" ? H.projects.filter((p) => stageOf(p) === "edit" && !p.auto)
+    : phase === "auto" ? H.runs
     : phase === "studio" ? H.projects.filter((p) => stageOf(p) === "studio")
     : H.projects.filter((p) => stageOf(p) === "final").concat(H.final);
 }
@@ -58,7 +61,7 @@ function renderPhases() {
     const n = itemsOf(key).filter((p) => !p.trashed).length;
     const b = el("button", { class: "phase" + (H.phase === key ? " on" : "") + (key === "studio" ? " studio" : ""), type: "button", role: "tab", "aria-selected": String(H.phase === key),
       onclick: () => { H.phase = key; H.trash = false; try { localStorage.setItem("ef.home.phase", key); } catch (e) { /* off */ } render(); } },
-      key === "studio" ? null : el("span", { class: "phase-n", text: String(i + 1) }), el("span", { class: "phase-ic" }, icon(ic)),
+      key === "studio" || key === "auto" ? null : el("span", { class: "phase-n", text: String(i + 1) }), el("span", { class: "phase-ic" }, icon(ic)),
       el("span", { class: "t" }, el("b", { text: name }), el("small", { text: line })), el("span", { class: "count num", text: String(n) }));
     box.append(b);
   });
@@ -81,6 +84,8 @@ function render() {
   $("pickBar").hidden = true;
   renderPhases();
   renderSub();
+  $("viewToggle").hidden = H.phase === "auto";
+  if (H.phase === "auto") { renderAuto(); return; }
   const final = H.phase === "final", made = madeView();
   $("libFilter").hidden = !made;
   $("createRow").hidden = final || made;
@@ -449,6 +454,7 @@ async function createProject(dropped) {
       const r = await api("/api/clipsets", { method: "POST", json: { source: d.id } });
       location.href = "/clips?c=" + r.clipset.id;
     } else if (H.phase === "studio") await openInStudio(d.id);
+    else if (H.phase === "auto") await newAuto(d);
     else await openInEditor(d.id, 2);
   } catch (e) { toast(errText(e), true); }
   finally { bar.hidden = true; }
@@ -565,6 +571,9 @@ async function storagePanel() {
       onclick: (e) => { e.preventDefault(); H.phase = "clips"; H.sub = "made"; H.trash = false; try { localStorage.setItem("ef.home.phase", "clips"); localStorage.setItem("ef.home.sub", "made"); } catch (er) { /* off */ } render(); } },
       icon("film"), el("span", { text: "Made clips" })));
   }
+  nav.append(el("a", { href: "/?phase=auto", class: "home-link", title: "Automation: shorts out of a movie, Clips and Edit done by the app",
+    onclick: (e) => { e.preventDefault(); H.phase = "auto"; H.trash = false; try { localStorage.setItem("ef.home.phase", "auto"); } catch (er) { /* off */ } render(); } },
+    icon("pulse"), el("span", { text: "Automation" })));
   nav.append(el("a", { href: "/?phase=studio", class: "home-link studio-side", title: "Studio: open any video, also a finished one, and change anything",
     onclick: (e) => { e.preventDefault(); H.phase = "studio"; H.trash = false; try { localStorage.setItem("ef.home.phase", "studio"); } catch (er) { /* off */ } render(); } },
     icon("sparkles"), el("span", { text: "Studio" })));
@@ -608,3 +617,96 @@ async function storagePanel() {
   render();
   loadAll();
 })();
+
+// ------------------------------------------------------------------ Automation: shorts out of a movie, Clips and Edit done by the app
+const AUTO_LENGTHS = [["45", "0:45"], ["60", "1:00"], ["100", "1:40"], ["120", "2:00"], ["180", "3:00"]];
+async function newAuto(d) {
+  let shorts = "3", length = "100", versions = "both";
+  try { const o = JSON.parse(localStorage.getItem("ef.auto") || "{}"); shorts = o.shorts || shorts; length = o.length || length; versions = o.versions || versions; } catch (e) { /* off */ }
+  const name = el("input", { class: "input", placeholder: "From the file name", maxlength: "60", "aria-label": "Movie name" });
+  const body = [
+    el("p", { class: "hint", text: d.name }),
+    el("div", { class: "field" }, el("span", { text: "Movie name" }), name),
+    el("div", { class: "field" }, el("span", { text: "How many shorts" }), segmented(["1", "2", "3", "4", "5", "6", "8", "10"].map((v) => [v, v]), shorts, (v) => { shorts = v; })),
+    el("div", { class: "field" }, el("span", { text: "Length of each" }), segmented(AUTO_LENGTHS, length, (v) => { length = v; })),
+    el("div", { class: "field" }, el("span", { text: "Versions" }), segmented([["both", "Odd and Even"], ["odd", "Odd only"]], versions, (v) => { versions = v; })),
+    el("p", { class: "note", text: "It finds the best parts by talking, loudness and motion, then makes the clips, the Odd / Even versions, removes every 4th second, fixes what the cuts broke and separates the scenes. Nothing is rendered: you check each one, then send it to Final." }),
+  ];
+  const go = await dialogBox("New automation", body, [["Cancel", null, "ghost"], ["Start", () => true, "primary"]]);
+  if (!go) return;
+  try { localStorage.setItem("ef.auto", JSON.stringify({ shorts, length, versions })); } catch (e) { /* off */ }
+  await api("/api/auto", { method: "POST", json: { source: d.id, name: name.value.trim(), settings: { shorts: +shorts, length: +length, versions } } });
+  toast("Started. It goes on by itself, also when you leave this page.");
+  await loadAll();
+}
+async function autoDo(r, act) {
+  if (act === "delete" && !(await askYes("Delete '" + r.name + "'? The projects it made go to the trash of Edit, where you can restore them.", "Delete", true))) return;
+  try { await api("/api/auto/" + r.id + "/" + act, { method: "POST", json: {} }); await loadAll(); }
+  catch (e) { toast(errText(e), true); }
+}
+function autoState(r) {
+  return { running: ["Working", ""], waiting: ["Waiting for another one", ""], done: ["Ready to check", " good"], failed: ["Failed", " bad"], stopped: ["Stopped", " bad"] }[r.state] || [r.state, ""];
+}
+const mss = (t) => { t = Math.max(0, Math.round(t || 0)); return Math.floor(t / 60) + ":" + String(t % 60).padStart(2, "0"); };
+function autoBar(f) {
+  const bar = el("i"); bar.style.width = Math.round((f || 0) * 100) + "%";
+  return el("span", { class: "prog" + (f ? "" : " wait") }, bar);
+}
+function autoCard(r) {
+  const [label, cls] = autoState(r), busy = r.state === "running" || r.state === "waiting";
+  const steps = el("ol", { class: "auto-steps" });
+  for (const s of r.steps) {
+    const ic = s.state === "done" ? "check" : s.state === "failed" ? "warn" : s.state === "running" && busy ? "clock" : null;
+    steps.append(el("li", { class: "auto-step " + (busy || s.state !== "running" ? s.state : "waiting") },
+      el("span", { class: "auto-dot" }, ic ? icon(ic, "s") : null),
+      el("span", { class: "t" }, el("b", { text: s.name }), s.note ? el("small", { text: s.note }) : null),
+      s.state === "running" && busy ? autoBar(s.progress) : null));
+  }
+  const acts = el("div", { class: "row" });
+  if (busy) acts.append(btn("Stop", { icon: "x", cls: "sm ghost", onclick: () => autoDo(r, "stop") }));
+  else acts.append(btn("Run again", { icon: "restore", cls: "sm ghost", title: "The same movie and settings, as a new automation", onclick: () => autoDo(r, "again") }));
+  acts.append(btn("", { icon: "trash", cls: "sm ghost", title: "Delete (its projects go to the trash of Edit)", onclick: () => autoDo(r, "delete") }));
+  const shorts = el("div", { class: "auto-shorts" });
+  for (const s of r.shorts) {
+    const row = el("div", { class: "auto-short" },
+      el("div", { class: "t" }, el("b", { class: "ellip", text: s.name }), el("small", { class: "num", text: "From " + mss(s.start) + " to " + mss(s.end) + " of the movie" })));
+    if (s.clip_ok) row.append(btn("Clip", { icon: "scissors", cls: "sm ghost", title: "The whole part of the movie (make other versions from it by hand)", onclick: () => { location.href = "/edit?p=" + s.clip; } }));
+    for (const v of s.versions) {
+      const n = (s.notes || {})[v.version] || {};
+      const tip = "Put back " + (n.back || 0) + " cut seconds, dropped " + ((n.dropped || 0) + (n.fit_out || 0)) + " dull ones, finished " + (n.finished || 0) + " sentences, " + (n.scenes || 0) + " scenes.";
+      row.append(btn(v.name.split(" - ").pop() + " · " + mss(v.length), { icon: "layers", cls: "sm", title: tip + " Open it to check.", onclick: () => { location.href = "/edit?p=" + v.id; } }));
+    }
+    shorts.append(row);
+  }
+  return el("div", { class: "auto-run" },
+    el("div", { class: "auto-head" },
+      el("div", { class: "t" }, el("b", { class: "ellip", text: r.name }), el("small", { class: "ellip", text: r.movie + " · " + r.settings.shorts + " × " + mss(r.settings.length) + (r.settings.versions === "odd" ? " · Odd only" : "") })),
+      el("span", { class: "pill" + cls, text: label }), acts),
+    r.error ? el("p", { class: "auto-err", text: r.error }) : null,
+    steps, r.shorts.length ? shorts : null);
+}
+function renderAuto() {
+  $("pickBar").hidden = true;
+  $("libFilter").hidden = true;
+  $("createRow").hidden = false; $("fromClip").hidden = true;
+  $("createTitle").textContent = "New automation";
+  $("createLine").textContent = "Choose a movie. The app picks the best parts and does Clips and Edit for you. Nothing is rendered: you check each short.";
+  $("projTitle").hidden = false; $("projTitle").textContent = "Automations";
+  $("trashBtn").hidden = true; $("emptyTrash").hidden = true;
+  const q = H.q.toLowerCase(), list = H.runs.filter((r) => !q || r.name.toLowerCase().includes(q) || r.movie.toLowerCase().includes(q));
+  $("projCount").textContent = list.length ? String(list.length) : "";
+  const grid = $("grid"); grid.className = "auto-list"; grid.replaceChildren();
+  if (!list.length) {
+    grid.append(el("div", { class: "proj-empty" }, icon("pulse", "l"), el("b", { text: H.q ? "Nothing matches '" + H.q + "'." : "No automations yet." }),
+      el("span", { class: "hint", text: H.q ? "" : "Press New automation and choose a movie." })));
+  }
+  for (const r of list) grid.append(autoCard(r));
+  clearTimeout(H.autoTimer);
+  if (H.runs.some((r) => r.state === "running" || r.state === "waiting")) {
+    H.autoTimer = setTimeout(async () => {
+      if (H.phase !== "auto") return;
+      try { H.runs = (await api("/api/auto")).runs; } catch (e) { /* tried again next time */ }
+      if (H.phase === "auto") render();
+    }, 1500);
+  }
+}
