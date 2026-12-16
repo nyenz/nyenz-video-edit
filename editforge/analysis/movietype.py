@@ -1,0 +1,140 @@
+"""What kind of movie is it? Asked of Wikipedia by its title (free, no key), else guessed from its sound.
+
+The type changes what Automation looks for: in an action movie motion and loud moments count more, in a drama talking
+counts more. When Wikipedia can't be reached (no internet, the site is busy) the sound is used instead, so a run never
+waits on the internet for more than a few seconds and never fails because of it.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import urllib.parse
+import urllib.request
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+API = "https://en.wikipedia.org/w/api.php"
+TIMEOUT = 8.0
+
+# what each type cares about: (talking, loudness, motion, talking that is loud)
+WEIGHTS: Dict[str, Tuple[float, float, float, float]] = {
+    "action": (0.30, 0.35, 0.35, 0.15),
+    "horror": (0.35, 0.40, 0.25, 0.20),
+    "comedy": (0.60, 0.20, 0.20, 0.15),
+    "drama": (0.60, 0.25, 0.15, 0.15),
+    "mixed": (0.50, 0.30, 0.20, 0.20),
+}
+NAMES = {"action": "Action", "horror": "Horror", "comedy": "Comedy", "drama": "Drama", "mixed": "Mixed"}
+
+# words in the Wikipedia text -> type (the first sentence counts 3 times as much as the categories)
+WORDS: Sequence[Tuple[str, str]] = (
+    ("horror", "horror"), ("slasher", "horror"), ("supernatural", "horror"), ("zombie", "horror"),
+    ("action", "action"), ("war film", "action"), ("superhero", "action"), ("martial arts", "action"), ("thriller", "action"),
+    ("heist", "action"), ("spy", "action"), ("disaster", "action"), ("adventure", "action"), ("western", "action"),
+    ("science fiction", "action"), ("war ", "action"),
+    ("comedy", "comedy"), ("comedic", "comedy"), ("satire", "comedy"), ("parody", "comedy"),
+    ("drama", "drama"), ("romance", "drama"), ("romantic", "drama"), ("biographical", "drama"), ("musical", "drama"),
+    ("mystery", "drama"), ("crime", "drama"), ("coming-of-age", "drama"),
+)
+
+_YEAR = re.compile(r"(?<!\d)(19[2-9]\d|20[0-4]\d)(?!\d)")
+_JUNK = re.compile(r"\b(?:2160p|1080p|720p|480p|4k|uhd|hdr\d*|x264|x265|h\.?26[45]|hevc|10bit|8bit|web-?dl|webrip|bluray|brrip|bdrip|"
+                   r"dvdrip|hdtv|ddp?\d?(?:\.\d)?|aac\d?(?:\.\d)?|ac3|dts|atmos|remux|proper|repack|extended|unrated)\b", re.I)
+
+
+def parse_title(text: str) -> Tuple[str, Optional[int]]:
+    """'Civil.War.2024.1080p.BluRay.DDP5.1.x265-LAMA' -> ('Civil War', 2024). The words before the year are the title."""
+    s = re.sub(r"[._]+", " ", str(text or "")).strip()
+    s = re.sub(r"\[[^\]]*\]|\{[^}]*\}", " ", s)
+    m = None
+    for m2 in _YEAR.finditer(s):
+        if m2.start() > 0:                       # a title can start with a year-like number ("2012"); the year comes later
+            m = m2
+            break
+    if m:
+        title, year = s[:m.start()], int(m.group(1))
+    else:
+        title, year = _JUNK.split(s)[0], None
+    title = re.sub(r"[\s(\-]+$", "", " ".join(title.replace("(", " ").replace(")", " ").split()))
+    return (title or " ".join(s.split())[:60]), year
+
+
+def _get(params: Dict[str, Any], timeout: float) -> Dict[str, Any]:
+    from ..version import __version__
+    url = API + "?" + urllib.parse.urlencode(dict(params, format="json", formatversion=2))
+    req = urllib.request.Request(url, headers={"User-Agent": f"NyenzEdit/{__version__} (https://github.com/nyenz/nyenz-video-edit)"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def type_from_text(first: str, cats: Sequence[str]) -> Optional[str]:
+    """The type the words point to most (None when no word matches)."""
+    score: Dict[str, float] = {}
+    first, cat = " " + first.lower() + " ", " " + " | ".join(cats).lower() + " "
+    for word, kind in WORDS:
+        n = 3 * first.count(word) + cat.count(word)
+        if n:
+            score[kind] = score.get(kind, 0) + n
+    if not score:
+        return None
+    if score.get("action", 0) and score.get("action", 0) >= max(score.values()) * 0.75:
+        return "action"                           # "action comedy", "action drama": the action is what gets clipped
+    return max(score, key=lambda k: score[k])
+
+
+def pick_page(pages: List[Dict[str, Any]], title: str, year: Optional[int]) -> Optional[Dict[str, Any]]:
+    """The search result that is this film: it is called a film, has the year (when known) and shares the title's words."""
+    words = {w for w in re.findall(r"[a-z0-9]+", title.lower()) if len(w) > 2}
+    best, best_score = None, 0.0
+    for p in sorted(pages, key=lambda p: p.get("index", 99)):
+        text = (p.get("extract") or "")
+        first = text.split(". ")[0].lower()
+        if " film" not in " " + first and "movie" not in first:
+            continue
+        sc = 2.0 - 0.1 * p.get("index", 0)
+        if year and str(year) in first:
+            sc += 2
+        name = set(re.findall(r"[a-z0-9]+", str(p.get("title") or "").lower()))
+        if words:
+            sc += 2 * len(words & name) / len(words)
+        if sc > best_score:
+            best, best_score = p, sc
+    return best
+
+
+def from_wikipedia(title: str, year: Optional[int], timeout: float = TIMEOUT) -> Optional[Dict[str, Any]]:
+    """{'type', 'how': 'wikipedia', 'page', 'line'} or None (not found, or no internet)."""
+    if not title.strip():
+        return None
+    q = f"{title} {year} film" if year else f"{title} film"
+    try:
+        data = _get({"action": "query", "generator": "search", "gsrsearch": q, "gsrlimit": 5, "gsrnamespace": 0,
+                     "prop": "extracts|categories", "exintro": 1, "explaintext": 1, "exlimit": "max", "cllimit": "max",
+                     "clshow": "!hidden", "redirects": 1}, timeout)
+    except Exception:  # noqa: BLE001 - no internet, the site busy, a changed answer: the sound is used instead
+        return None
+    pages = (data.get("query") or {}).get("pages") or []
+    if isinstance(pages, dict):
+        pages = list(pages.values())
+    page = pick_page(pages, title, year)
+    if not page:
+        return None
+    text = page.get("extract") or ""
+    first = text.split(". ")[0]
+    cats = [str(c.get("title") or "").replace("Category:", "") for c in page.get("categories") or [] if isinstance(c, dict)]
+    kind = type_from_text(first, cats)
+    if not kind:
+        return None
+    return {"type": kind, "how": "wikipedia", "page": str(page.get("title") or ""), "line": first[:220]}
+
+
+def from_sound(speech: Sequence[float], db: Sequence[float]) -> Dict[str, Any]:
+    """A guess from the sound only: many loud bursts = action; a lot of talking and few bursts = drama."""
+    if not speech:
+        return {"type": "mixed", "how": "sound", "page": "", "line": ""}
+    talk = sum(1 for s in speech if s >= 0.5) / len(speech)
+    s = sorted(db)
+    mid = s[len(s) // 2]
+    burst = sum(1 for v in db if v > mid + 15) / len(db)
+    kind = "action" if burst > 0.06 else "drama" if talk > 0.35 and burst < 0.03 else "mixed"
+    return {"type": kind, "how": "sound", "page": "", "line": f"talking {round(talk * 100)} %, loud bursts {round(burst * 100)} %"}

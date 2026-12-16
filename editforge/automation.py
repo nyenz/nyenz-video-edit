@@ -28,7 +28,9 @@ from .core.errors import EditForgeError
 
 RUN_ID = r"[0-9a-f]{12}"
 HOP = 0.5                       # seconds in one judged step
-LENGTHS = (45, 60, 100, 120, 180)
+RANGES = ((45, 60), (60, 90), (90, 120), (120, 180))     # length of a short: anywhere inside the range
+PAD = 10.0                      # seconds looked at around a best part (its start and end move onto the nearest scene cut)
+CANDIDATES = 2                  # best parts looked at (for scenes and motion) for every short wanted
 MAX_SHORTS = 12
 KEEP_SHARE = 0.5 * 0.75         # a version keeps half the clip (odd / even), then 3 of every 4 seconds
 EXTRA = 1.2                     # take a little more than needed, so the dull parts can go
@@ -41,10 +43,12 @@ DULL = 0.15                     # a score this low (nobody talks, it is quiet an
 class Judged:
     """What the movie is like at every HOP seconds: speech (0..1), loud (0..~1.5), motion (0..~1.5), and their score."""
 
-    def __init__(self, speech: List[float], loud: List[float], motion: List[float], probs: List[float]):
+    def __init__(self, speech: List[float], loud: List[float], motion: List[float], probs: List[float],
+                 weights: Tuple[float, float, float, float] = (0.5, 0.3, 0.2, 0.2)):
         self.speech, self.loud, self.motion, self.probs = speech, loud, motion, probs
         n = len(speech)
-        self.score = [0.5 * speech[i] + 0.3 * min(1.2, loud[i]) + 0.2 * min(1.2, motion[i]) + 0.2 * speech[i] * min(1.0, loud[i])
+        ws, wl, wm, we = weights
+        self.score = [ws * speech[i] + wl * min(1.2, loud[i]) + wm * min(1.2, motion[i]) + we * speech[i] * min(1.0, loud[i])
                       for i in range(n)]
 
     def _rng(self, a: float, b: float) -> Tuple[int, int]:
@@ -84,7 +88,7 @@ def listen(path: str, duration: float, has_audio: bool, cancel: threading.Event,
     lis = talk.Listener()
     probs: List[float] = []
     db: List[float] = []
-    chunk = 300.0
+    chunk = 120.0                                        # small steps: the progress moves often and exactly
     t = 0.0
     per = int(round(HOP * talk.SR))
     while t < duration - 1e-6:
@@ -114,8 +118,9 @@ def listen(path: str, duration: float, has_audio: bool, cancel: threading.Event,
     return sp, db, probs
 
 
-def motion_of(feats: Any, n: int) -> List[float]:
-    """How much the picture changes in each HOP (0 when the scene finder gave nothing)."""
+def motion_of(feats: Any, n: int, offset: float = 0.0) -> List[float]:
+    """How much the picture changes in each HOP (0 when the scene finder gave nothing). ``offset``: where the frames of
+    ``feats`` start in the video (a part of it)."""
     if feats is None or len(feats) < 2:
         return [0.0] * n
     import numpy as np
@@ -124,7 +129,7 @@ def motion_of(feats: Any, n: int) -> List[float]:
     out = [0.0] * n
     cnt = [0] * n
     for k, v in enumerate(d.tolist()):
-        i = int((k + 1) / feats.fps / HOP)
+        i = int(((k + 1) / feats.fps + offset) / HOP)
         if 0 <= i < n:
             out[i] += v
             cnt[i] += 1
@@ -186,9 +191,13 @@ def _overlaps_kept(pieces: Sequence[Dict[str, Any]], q: Dict[str, Any]) -> bool:
     return any(not p.get("off") and p is not q and p["start"] < q["end"] - 1e-6 and p["end"] > q["start"] + 1e-6 for p in pieces)
 
 
-def make_sense(pieces: List[Dict[str, Any]], j: Judged, duration: float, target: float) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+def make_sense(pieces: List[Dict[str, Any]], j: Judged, duration: float, target: float,
+               lmin: Optional[float] = None) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
     """After 'remove every 4th second': put back removed seconds where someone talks or something big happens, drop
-    kept seconds that are dull, finish sentences at the cuts, then fit the version to ``target`` seconds."""
+    kept seconds that are dull, finish sentences at the cuts, then fit the version into ``lmin``..``target`` seconds
+    (a range: anywhere inside it is fine, so nothing good is cut and nothing dull is kept only to reach a number)."""
+    top = target if lmin is not None else target * 1.03
+    low = lmin if lmin is not None else target * 0.95
     from .analysis import talk
     ps = [dict(p) for p in pieces]
     notes = {"back": 0, "dropped": 0, "finished": 0, "fit_out": 0, "fit_in": 0}
@@ -233,7 +242,7 @@ def make_sense(pieces: List[Dict[str, Any]], j: Judged, duration: float, target:
                         p["start"] = new
                         notes["finished"] += 1
     length = project_mod.step_length(ps)
-    if length > target * 1.03:                             # 4. too long: the dullest seconds go, talking last
+    if length > top:                                       # 4. too long: the dullest seconds go, talking last
         order = sorted((i for i, p in enumerate(ps) if not p.get("off")),
                        key=lambda i: (j.talk(ps[i]["start"], ps[i]["end"]) >= 0.5, j.at(ps[i]["start"], ps[i]["end"])))
         for i in order:
@@ -244,10 +253,10 @@ def make_sense(pieces: List[Dict[str, Any]], j: Judged, duration: float, target:
             ps[i]["off"] = True
             length -= project_mod.out_len(ps[i])
             notes["fit_out"] += 1
-    elif length < target * 0.95:                           # 5. too short: the best removed seconds come back
+    elif length < low:                                     # 5. too short: the best removed seconds come back
         order = sorted((i for i, p in enumerate(ps) if p.get("off")), key=lambda i: -j.at(ps[i]["start"], ps[i]["end"]))
         for i in order:
-            if length >= target:
+            if length >= (target if lmin is None else low):
                 break
             if _overlaps_kept(ps, ps[i]):
                 continue
@@ -259,6 +268,91 @@ def make_sense(pieces: List[Dict[str, Any]], j: Judged, duration: float, target:
     return ps, notes
 
 
+# ------------------------------------------------------------------------------------------------ scenes in parts only
+def read_part(path: str, start: float, length: float, cancel: threading.Event, progress: Callable[[float], None]) -> Any:
+    """The scene finder's picture fingerprints (12 a second) of one part of a video only: a movie is never read whole.
+    progress(seconds read). Returns Features whose ``at`` answers in the video's own time."""
+    from .analysis import shots
+    from .core.ffmpeg import get_tools
+    import numpy as np
+    span = ["-ss", f"{max(0.0, start):.3f}"] if start > 0 else []
+    args = [get_tools().ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error"] + span + ["-t", f"{length:.3f}", "-i", path,
+            "-map", "0:v:0", "-an", "-vf", f"fps={shots.FPS:g},scale={shots.W}:{shots.H}:flags=area,format=rgb24",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    thumbs, hists = [], []
+    try:
+        for block in shots._tiny_frames(args, int(length * shots.FPS), cancel, lambda n: progress(n / shots.FPS)):
+            t, h = shots._summarise(block)
+            thumbs.append(t)
+            hists.append(h)
+    except shots.Cancelled:
+        raise EditForgeError("Stopped.", "")
+    if not thumbs:
+        return None
+    return PartFeatures(shots.FPS, np.concatenate(thumbs), np.concatenate(hists), max(0.0, start))
+
+
+def _part_class() -> Any:
+    from dataclasses import dataclass
+    from .analysis import shots
+
+    @dataclass
+    class _PF(shots.Features):
+        offset: float = 0.0
+
+        def at(self, t: float) -> int:                    # the video's own time -> a frame of this part
+            return max(0, min(len(self) - 1, int(round((t - self.offset) * self.fps))))
+    return _PF
+
+
+def PartFeatures(fps: float, thumbs: Any, hist: Any, offset: float) -> Any:      # noqa: N802 - made on first use (numpy is optional)
+    global _PF_CLASS
+    if _PF_CLASS is None:
+        _PF_CLASS = _part_class()
+    return _PF_CLASS(fps, thumbs, hist, offset)
+
+
+_PF_CLASS: Any = None
+
+
+def part_cuts(feats: Any) -> List[Tuple[float, str]]:
+    """The scene changes inside a part, in the video's own time: (time, kind)."""
+    from .analysis import shots
+    if feats is None or len(feats) < 3:
+        return []
+    off = getattr(feats, "offset", 0.0)
+    base = shots.Features(feats.fps, feats.thumbs, feats.hist)          # find_cuts works in the part's own time
+    return [(round(c.t + off, 4), c.kind) for c in shots.find_cuts(base, 1.0)]
+
+
+def merge_parts(parts: List[Tuple[float, float]]) -> List[Tuple[float, float]]:
+    out: List[List[float]] = []
+    for a, b in sorted(parts):
+        if out and a <= out[-1][1] + 1.0:
+            out[-1][1] = max(out[-1][1], b)
+        else:
+            out.append([a, b])
+    return [(a, b) for a, b in out]
+
+
+def best_window(j: Judged, a: float, b: float, length: float, cuts: Sequence[float]) -> Tuple[float, float, float]:
+    """The best ``length`` seconds inside a..b, its ends moved onto scene cuts nearby."""
+    if b - a <= length + 0.5:
+        return a, b, j.at(a, b)
+    best = (j.at(a, a + length), a)
+    t = a
+    while t + length <= b + 1e-6:
+        sc = j.at(t, t + length)
+        if sc > best[0]:
+            best = (sc, t)
+        t += 2.0
+    s0, e0 = best[1], best[1] + length
+    s1, e1 = snap(s0, cuts, 8.0), snap(e0, cuts, 8.0)
+    if e1 - s1 < length * 0.7:
+        s1, e1 = s0, e0
+    return round(max(a, s1), 3), round(min(b, e1), 3), best[0]
+
+
 # ------------------------------------------------------------------------------------------------ the runs
 def clean_settings(raw: Any) -> Dict[str, Any]:
     raw = raw if isinstance(raw, dict) else {}
@@ -267,15 +361,28 @@ def clean_settings(raw: Any) -> Dict[str, Any]:
     except (TypeError, ValueError):
         shorts = 3
     try:
-        length = int(float(raw.get("length") or 100))
+        lmax = float(raw.get("lmax") or 0)
+        lmin = float(raw.get("lmin") or 0)
     except (TypeError, ValueError):
-        length = 100
-    return {"shorts": max(1, min(MAX_SHORTS, shorts)), "length": length if length in LENGTHS else 100,
-            "versions": "odd" if raw.get("versions") == "odd" else "both"}
+        lmax = lmin = 0.0
+    if not lmax:                                        # an older run: one exact length
+        try:
+            length = float(raw.get("length") or 0)
+        except (TypeError, ValueError):
+            length = 0.0
+        lmin, lmax = (round(length * 0.9), length) if length else (90.0, 120.0)
+    lmax = max(15.0, min(600.0, lmax))
+    lmin = max(10.0, min(lmax, lmin or lmax * 0.9))
+    return {"shorts": max(1, min(MAX_SHORTS, shorts)), "lmin": round(lmin), "lmax": round(lmax),
+            "versions": "odd" if raw.get("versions") == "odd" else "both", "mode": "clips" if raw.get("mode") == "clips" else "movie"}
 
 
-STEPS = (("listen", "Listen to the movie"), ("scenes", "Find the scenes"), ("choose", "Choose the best parts"),
-         ("edit", "Make the clips and edit them"))
+STEPS = {
+    "movie": (("listen", "Listen to the movie", 0.22), ("type", "Find the movie type", 0.03),
+              ("scenes", "Find the scenes in the best parts", 0.62), ("edit", "Make the clips and edit them", 0.13)),
+    "clips": (("listen", "Listen to your clips", 0.25), ("type", "Find the movie type", 0.03),
+              ("scenes", "Find the scenes", 0.55), ("edit", "Edit them", 0.17)),
+}
 
 
 class Runs:
@@ -340,6 +447,8 @@ class Runs:
             d = self.load(rid)
             for s in d["steps"]:
                 if s["key"] == key:
+                    if "state" in fields and fields["state"] == "running" and not s.get("since"):
+                        s["since"] = time.time()
                     s.update(fields)
             self._write(d, must="state" in fields)
 
@@ -347,6 +456,23 @@ class Runs:
         with self._file_lock:
             out = [json.loads(json.dumps(d)) for d in self._mem.values()]
         return sorted(out, key=lambda d: d.get("created", 0), reverse=True)
+
+    @staticmethod
+    def progress(d: Dict[str, Any]) -> Tuple[float, Optional[float]]:
+        """(how much of the whole run is done 0..1, seconds left or None while it is too early to tell)."""
+        steps = d.get("steps") or []
+        total = sum(float(s.get("weight") or 0.25) for s in steps) or 1.0
+        done = sum(float(s.get("weight") or 0.25) * (1.0 if s.get("state") == "done" else float(s.get("progress") or 0)
+                                                     if s.get("state") == "running" else 0.0) for s in steps)
+        f = max(0.0, min(1.0, done / total))
+        if d.get("state") == "done":
+            return 1.0, 0.0
+        if d.get("state") != "running" or not d.get("started"):
+            return f, None
+        spent = time.time() - float(d["started"])
+        if f < 0.03 or spent < 4:
+            return f, None
+        return f, max(0.0, spent * (1 - f) / f)
 
     def view(self) -> List[Dict[str, Any]]:
         """The runs for Home, each with its shorts and their versions as they are now (renamed, trashed, changed)."""
@@ -368,24 +494,51 @@ class Runs:
                     continue
                 shorts.append(dict(s, name=(clip or {}).get("name") or s.get("name"), versions=vers,
                                    clip_ok=bool(clip and not clip.get("trashed"))))
-            out.append(dict(d, shorts=shorts))
+            f, eta = self.progress(d)
+            out.append(dict(d, shorts=shorts, settings=clean_settings(d.get("settings")), overall=round(f, 4),
+                            eta=None if eta is None else round(eta), now=time.time()))
         return out
 
     # -- actions
-    def start(self, source: str, settings: Any, name: str = "") -> Dict[str, Any]:
+    def start(self, source: str, settings: Any, name: str = "", sources: Optional[Sequence[str]] = None) -> Dict[str, Any]:
+        """A movie (``source``), or your own clips (``sources``: made clips or videos from your computer)."""
         st = self.state
-        src = st.resolve_input(source)
         from .core.media import probe_media
-        info = probe_media(src)
-        if info.duration < 10:
-            raise EditForgeError("That video is too short to take shorts from.", "Choose a movie (a longer video).")
-        if not info.has_video:
-            raise EditForgeError("That file has no picture.", "Choose a video.")
+        from .analysis import movietype
+        cfg = clean_settings(dict(settings if isinstance(settings, dict) else {}, mode="clips" if sources else "movie"))
+        if sources:
+            files = [str(x) for x in sources if str(x or "")][:40]
+            if not files:
+                raise EditForgeError("No clips were chosen.", "Choose at least one clip.")
+            infos = []
+            for f in files:
+                info = probe_media(st.resolve_input(f))
+                if not info.has_video:
+                    raise EditForgeError(f"'{Path(st.resolve_input(f)).name}' has no picture.", "Choose videos only.")
+                if info.duration < 3:
+                    raise EditForgeError(f"'{Path(st.resolve_input(f)).name}' is too short (under 3 seconds).", "Leave it out.")
+                infos.append((f, Path(st.resolve_input(f)).name, round(info.duration, 3)))
+            source = files[0]
+            title, year = movietype.parse_title(name) if name.strip() else (project_mod.nice_title(Path(infos[0][1]).stem), None)
+            movie = f"{len(files)} clip{'s' if len(files) != 1 else ''}"
+            duration = round(sum(x[2] for x in infos), 3)
+            clips = [{"file": f, "name": n, "duration": du} for f, n, du in infos]
+        else:
+            src = st.resolve_input(source)
+            info = probe_media(src)
+            if info.duration < 10:
+                raise EditForgeError("That video is too short to take shorts from.", "Choose a movie (a longer video).")
+            if not info.has_video:
+                raise EditForgeError("That file has no picture.", "Choose a video.")
+            title, year = movietype.parse_title(name if name.strip() else Path(src).stem)
+            movie, duration, clips = Path(src).name, round(info.duration, 3), []
         rid = uuid.uuid4().hex[:12]
-        title = " ".join(str(name or project_mod.nice_title(Path(src).stem)).split())[:60] or "Movie"
-        d = {"id": rid, "name": title, "source": source, "movie": Path(src).name, "duration": round(info.duration, 3),
-             "settings": clean_settings(settings), "state": "waiting", "error": "", "created": time.time(), "ended": 0,
-             "steps": [{"key": k, "name": n, "state": "waiting", "progress": 0.0, "note": ""} for k, n in STEPS], "shorts": []}
+        label = (f"{title} ({year})" if year else title)[:60] or "Movie"
+        d = {"id": rid, "name": label, "title": title, "year": year, "typed": bool(name.strip()), "source": source,
+             "sources": [c["file"] for c in clips], "clips": clips, "movie": movie, "duration": duration, "settings": cfg,
+             "state": "waiting", "error": "", "created": time.time(), "ended": 0, "kind": None,
+             "steps": [{"key": k, "name": n, "weight": w, "state": "waiting", "progress": 0.0, "note": ""} for k, n, w in STEPS[cfg["mode"]]],
+             "shorts": []}
         self._write(d)
         self._cancel[rid] = threading.Event()
         threading.Thread(target=self._run, args=(rid,), name="editforge-auto", daemon=True).start()
@@ -404,7 +557,8 @@ class Runs:
         d = self.load(rid)
         if d.get("state") in ("running", "waiting"):
             raise EditForgeError("This one is still working.", "Wait for it, or press Stop.")
-        return self.start(d["source"], d.get("settings"), d.get("name") or "")
+        name = d.get("name") if d.get("typed") or not d.get("sources") else ""
+        return self.start(d["source"], d.get("settings"), str(name or ""), d.get("sources") or None)
 
     def delete(self, rid: str) -> bool:
         """The run goes; the projects it made go to the trash of Edit (they can be restored there)."""
@@ -413,6 +567,7 @@ class Runs:
             self.stop(rid)
         st = self.state
         ids = [x for s in d.get("shorts") or [] for x in [s.get("clip")] + list(s.get("versions") or []) if x]
+        from .core.cache import atomic_write_json
         for pid in ids:
             try:
                 p = st.load_project(pid)
@@ -420,7 +575,6 @@ class Runs:
                 continue
             p.pop("auto", None)
             p["trashed"] = p.get("trashed") or time.time()
-            from .core.cache import atomic_write_json
             atomic_write_json(st.project_path(pid), p)
         with self._file_lock:
             self._mem.pop(rid, None)
@@ -437,125 +591,219 @@ class Runs:
             if cancel.is_set():
                 return
             self._update(rid, state="running", started=time.time())
-            cur = "listen"
             try:
-                self._work(rid, cancel, lambda k: None)
+                self._work(rid, cancel)
                 if cancel.is_set():
                     return
                 self._update(rid, state="done", ended=time.time())
-            except EditForgeError as exc:
+            except Exception as exc:  # noqa: BLE001 - shown to the person, never hidden
                 if cancel.is_set():
                     return
                 d = self.load(rid)
-                cur = next((s["key"] for s in d["steps"] if s["state"] == "running"), cur)
-                self._step(rid, cur, state="failed", note=exc.message)
-                self._update(rid, state="failed", error=exc.message + ((" " + exc.fix) if getattr(exc, "fix", "") else ""), ended=time.time())
-            except Exception as exc:  # noqa: BLE001 - shown to the person, never hidden
-                d = self.load(rid)
-                cur = next((s["key"] for s in d["steps"] if s["state"] == "running"), cur)
-                self._step(rid, cur, state="failed", note=str(exc)[:200])
-                self._update(rid, state="failed", error="Something went wrong: " + str(exc)[:200],
-                             trace=traceback.format_exc()[-2000:], ended=time.time())
+                cur = next((s["key"] for s in d["steps"] if s["state"] == "running"), d["steps"][0]["key"])
+                if isinstance(exc, EditForgeError):
+                    msg = exc.message + ((" " + exc.fix) if getattr(exc, "fix", "") else "")
+                else:
+                    msg = "Something went wrong: " + str(exc)[:200]
+                self._step(rid, cur, state="failed", note=msg[:300])
+                extra = {} if isinstance(exc, EditForgeError) else {"trace": traceback.format_exc()[-2000:]}
+                self._update(rid, state="failed", error=msg, ended=time.time(), **extra)
             finally:
                 self._cancel.pop(rid, None)
 
-    def _work(self, rid: str, cancel: threading.Event, _: Any) -> None:
-        from .analysis import shots
+    def _ticker(self, rid: str, key: str) -> Callable[[float], None]:
+        """progress(0..1) for a step, saved at most every half second (and always at the end)."""
+        last = [0.0]
+
+        def tick(f: float) -> None:
+            now = time.time()
+            if now - last[0] >= 0.5 or f >= 1:
+                last[0] = now
+                self._step(rid, key, progress=round(max(0.0, min(1.0, f)), 4))
+        return tick
+
+    def _work(self, rid: str, cancel: threading.Event) -> None:
+        from .analysis import movietype, shots
         from .core.media import probe_media
         st = self.state
         d = self.load(rid)
         cfg = clean_settings(d.get("settings"))
-        src = st.resolve_input(d["source"])
-        info = probe_media(src)
-        dur = info.duration
-
-        # 1. listen
-        self._step(rid, "listen", state="running")
-        last = [0.0]
-
-        def lp(f: float) -> None:
-            if time.time() - last[0] > 1.0 or f >= 1:
-                last[0] = time.time()
-                self._step(rid, "listen", progress=round(f, 3))
-        speech, db, probs = listen(src, dur, info.has_audio, cancel, lp)
-        talk_share = sum(1 for s in speech if s >= 0.5) / max(1, len(speech))
-        self._step(rid, "listen", state="done", progress=1.0,
-                   note=("No sound in this video: judged by the picture only." if not info.has_audio
-                         else f"Someone talks in {round(talk_share * 100)} % of the movie."))
-
-        # 2. scenes (the same finder as Separate scenes; its results are kept for the Edit pages too)
-        self._step(rid, "scenes", state="running")
         if not shots.available():
-            raise EditForgeError("Finding scenes needs the 'numpy' add-on.", "Install the newest version of Nyenz Edit.")
-        status = st.scenes.start(src, dur, True)
-        restarts = 0
-        while status["state"] not in ("ready", "failed"):
-            if cancel.is_set():
-                raise EditForgeError("Stopped.", "")
-            if status["state"] in ("none", "stopped"):          # stopped from an Edit page of the same movie: start it again
-                restarts += 1
-                if restarts > 3:
-                    raise EditForgeError("Finding the scenes was stopped.", "Press Run again.")
-                status = st.scenes.start(src, dur, True)
-                continue
-            note = f"Waiting for {status.get('place')} other video(s)." if status["state"] == "queued" and status.get("place") else ""
-            self._step(rid, "scenes", progress=round(float(status.get("progress") or 0), 3), note=note)
-            time.sleep(1.0)
-            status = st.scenes.status(src)
-        if status["state"] == "failed":
-            raise EditForgeError("The scenes could not be found: " + str(status.get("error") or ""), "Press Run again.")
-        cuts = [float(c) for c in status.get("scenes") or []]
-        feats = st.scenes.features(src)
-        self._step(rid, "scenes", state="done", progress=1.0, note=f"{len(cuts) + 1} scenes.")
+            raise EditForgeError("Automation needs the 'numpy' add-on.", "Install the newest version of Nyenz Edit.")
+        if cfg["mode"] == "clips":
+            items = []
+            for c in d["clips"]:
+                path = st.resolve_input(c["file"])
+                info = probe_media(path)
+                items.append({"file": c["file"], "path": path, "info": info, "name": Path(c["name"]).stem})
+        else:
+            path = st.resolve_input(d["source"])
+            items = [{"file": d["source"], "path": path, "info": probe_media(path), "name": d["name"]}]
 
-        # 3. choose
-        self._step(rid, "choose", state="running")
-        n = len(speech)
-        j = Judged(speech, normalise(db), normalise(motion_of(feats, n)), probs)
-        target = float(cfg["length"])
-        clip_len = min(dur, target / KEEP_SHARE * EXTRA)
-        picks = choose_clips(j, dur, cfg["shorts"], clip_len, cuts)
+        # 1. listen (every clip, or the whole movie): talking and loudness
+        self._step(rid, "listen", state="running")
+        tick = self._ticker(rid, "listen")
+        total = sum(x["info"].duration for x in items) or 1.0
+        done = 0.0
+        for x in items:
+            base = done
+            x["speech"], x["db"], x["probs"] = listen(x["path"], x["info"].duration, x["info"].has_audio, cancel,
+                                                      lambda f, b=base, du=x["info"].duration: tick((b + f * du) / total))
+            done += x["info"].duration
+        all_speech = [v for x in items for v in x["speech"]]
+        all_db = [v for x in items for v in x["db"]]
+        talk_share = sum(1 for s in all_speech if s >= 0.5) / max(1, len(all_speech))
+        self._step(rid, "listen", state="done", progress=1.0,
+                   note=(f"Someone talks in {round(talk_share * 100)} % of it." if any(x["info"].has_audio for x in items)
+                         else "No sound: judged by the picture only."))
+
+        # 2. the movie type: Wikipedia by its title, else a guess from the sound
+        self._step(rid, "type", state="running", progress=0.1)
+        kind = None
+        if cfg["mode"] == "movie" or d.get("typed"):
+            kind = movietype.from_wikipedia(d.get("title") or "", d.get("year"))
+        if kind is None:
+            kind = movietype.from_sound(all_speech, all_db)
+        weights = movietype.WEIGHTS[kind["type"]]
+        label = movietype.NAMES[kind["type"]]
+        note = (f"{label} (Wikipedia: {kind['page']})." if kind["how"] == "wikipedia"
+                else f"{label} (guessed from the sound: Wikipedia could not be asked or did not know it).")
+        self._update(rid, kind=kind)
+        self._step(rid, "type", state="done", progress=1.0, note=note)
+        if cancel.is_set():
+            raise EditForgeError("Stopped.", "")
+
+        # 3. scenes (and motion): only in the best parts of a movie; in every clip of your own
+        self._step(rid, "scenes", state="running")
+        tick = self._ticker(rid, "scenes")
+        lmin, lmax = float(cfg["lmin"]), float(cfg["lmax"])
+        picks: List[Dict[str, Any]] = []                  # {"item", "start", "end", "score", "feats", "cuts"}
+        if cfg["mode"] == "movie":
+            x = items[0]
+            dur = x["info"].duration
+            loud = normalise(x["db"])
+            rough = Judged(x["speech"], loud, [0.0] * len(x["speech"]), x["probs"], weights)
+            clip_len = min(dur, lmax / KEEP_SHARE * EXTRA)
+            whole = st.scenes.status(x["path"])          # the whole movie was looked at before (Separate scenes): use it
+            cands = choose_clips(rough, dur, cfg["shorts"] * CANDIDATES, clip_len, [])
+            parts = merge_parts([(max(0.0, a - PAD), min(dur, b + PAD)) for a, b, _ in cands])
+            if whole.get("state") == "ready" and st.scenes.features(x["path"]) is not None:
+                feats_all = st.scenes.features(x["path"])
+                cuts_all = [float(c) for c in whole.get("scenes") or []]
+                motion = normalise(motion_of(feats_all, len(x["speech"])))
+                part_data = [(a, b, feats_all, [c for c in cuts_all if a <= c <= b]) for a, b in parts]
+                how = "the movie's saved scenes"
+                tick(1.0)
+            else:
+                need = sum(b - a for a, b in parts) or 1.0
+                got = 0.0
+                part_data = []
+                mot = [0.0] * len(x["speech"])
+                for a, b in parts:
+                    g0 = got
+                    pf = read_part(x["path"], a, b - a, cancel, lambda s, g=g0: tick(min(0.999, (g + s) / need)))
+                    got += b - a
+                    cuts = [t for t, _k in part_cuts(pf)]
+                    m = motion_of(pf, len(mot), a)
+                    for i in range(len(mot)):
+                        if m[i]:
+                            mot[i] = m[i]
+                    part_data.append((a, b, pf, cuts))
+                inside = [v for v in mot if v]
+                lo_m, hi_m = _pct(inside, 0.5), _pct(inside, 0.95)
+                motion = [max(0.0, min(1.5, (v - lo_m) / max(1e-6, hi_m - lo_m))) if v else 0.0 for v in mot]
+                how = f"{round(need / 60, 1)} of {round(dur / 60)} min looked at"
+            j = Judged(x["speech"], loud, motion, x["probs"], weights)
+            x["judged"] = j
+            found = []
+            for ca, cb, _ in cands:                       # each best part, inside the part of the movie that was read
+                a0, b0 = max(0.0, ca - PAD), min(dur, cb + PAD)
+                pa, pb, pf, cuts = next((p for p in part_data if p[0] <= a0 + 1e-6 and b0 <= p[1] + 1e-6), part_data[0])
+                s, e, sc = best_window(j, a0, b0, clip_len, cuts)
+                found.append({"item": x, "start": s, "end": e, "score": sc, "feats": pf, "cuts": cuts})
+            found.sort(key=lambda q: -q["score"])
+            for q in found:
+                if any(q["start"] < p["end"] and q["end"] > p["start"] for p in picks):
+                    continue
+                picks.append(q)
+                if len(picks) >= cfg["shorts"]:
+                    break
+            picks.sort(key=lambda q: q["start"])
+            ncuts = sum(len([c for c in q["cuts"] if q["start"] < c < q["end"]]) for q in picks)
+            note = (f"{len(picks)} part{'s' if len(picks) != 1 else ''} of about {round(clip_len / 60, 1)} min, {ncuts} scene changes "
+                    f"({how}).") + ("" if len(picks) >= cfg["shorts"] else f" The movie only has room for {len(picks)}.")
+        else:
+            need = sum(x["info"].duration for x in items) or 1.0
+            got = 0.0
+            for x in items:
+                g0 = got
+                du = x["info"].duration
+                pf = read_part(x["path"], 0.0, du, cancel, lambda s, g=g0: tick(min(0.999, (g + s) / need)))
+                got += du
+                cuts = [t for t, _k in part_cuts(pf)]
+                motion = normalise(motion_of(pf, len(x["speech"])))
+                x["judged"] = Judged(x["speech"], normalise(x["db"]), motion, x["probs"], weights)
+                picks.append({"item": x, "start": 0.0, "end": round(du, 3), "score": x["judged"].at(0, du), "feats": pf, "cuts": cuts})
+            ncuts = sum(len(q["cuts"]) for q in picks)
+            note = f"{ncuts + len(picks)} scenes in {len(picks)} clip{'s' if len(picks) != 1 else ''}."
         if not picks:
             raise EditForgeError("No good parts were found.", "Try a longer movie.")
-        self._step(rid, "choose", state="done", progress=1.0,
-                   note=f"{len(picks)} part{'s' if len(picks) != 1 else ''} of about {round(clip_len / 60, 1)} min" +
-                        ("" if len(picks) >= cfg["shorts"] else f" (the movie only has room for {len(picks)})") + ".")
+        # every hard cut that will be used is put on its exact frame (the fingerprints are 12 a second)
+        tick(0.999)
+        for q in picks:
+            exact = []
+            for c in q["cuts"]:
+                if q["start"] - 0.5 <= c <= q["end"] + 0.5:
+                    if cancel.is_set():
+                        raise EditForgeError("Stopped.", "")
+                    try:
+                        exact.append(shots.refine_cut(q["item"]["path"], c, radius=0.3))
+                    except Exception:  # noqa: BLE001 - the rough time is kept
+                        exact.append(c)
+            q["cuts"] = sorted(exact)
+        self._step(rid, "scenes", state="done", progress=1.0, note=note)
 
         # 4. edit: the same projects as by hand
         self._step(rid, "edit", state="running")
-        for k, (a, b, sc) in enumerate(picks, 1):
+        tick = self._ticker(rid, "edit")
+        pairs_n = len(picks) * (2 if cfg["versions"] == "both" else 1)
+        made = 0
+        for k, q in enumerate(picks, 1):
             if cancel.is_set():
                 raise EditForgeError("Stopped.", "")
-            base = f"{d['name']} - Short {k}"[:68]
-            clip = st.save_project(uuid.uuid4().hex[:12], {"name": base, "source": d["source"], "pieces": [{"start": a, "end": b}],
+            x, a, b = q["item"], q["start"], q["end"]
+            dur, j = x["info"].duration, x["judged"]
+            base = (f"{d['name']} - Short {k}" if cfg["mode"] == "movie" else x["name"])[:68]
+            clip = st.save_project(uuid.uuid4().hex[:12], {"name": base, "source": x["file"], "pieces": [{"start": a, "end": b}],
                                                            "settings": {}, "stage": "edit"})
             self._mark(clip["id"], rid)
-            entry = {"clip": clip["id"], "name": base, "start": a, "end": b, "score": round(sc, 3), "versions": [], "notes": {}}
+            entry = {"clip": clip["id"], "name": base, "start": a, "end": b, "score": round(q["score"], 3), "versions": [], "notes": {},
+                     "file": x["file"]}
             odd, even = project_mod.odd_even(project_mod.clean_project(clip, dur)["pieces"])
             pairs = [("Odd", odd)] + ([("Even", even)] if cfg["versions"] == "both" else [])
             for label, plist in pairs:
                 thinned = project_mod.thin_pieces(plist)
-                fixed, notes = make_sense(thinned, j, dur, target)
-                sep, count = shots.separate(fixed, cuts, feats)
+                fixed, notes = make_sense(thinned, j, dur, lmax, lmin)
+                sep, count = shots.separate(fixed, q["cuts"], q["feats"])
                 if len(sep) > project_mod.MAX_PIECES:
                     sep = fixed
-                step0 = [dict(p) for p in plist]
                 v = st.save_project(uuid.uuid4().hex[:12], {
-                    "name": f"{base} - {label}", "source": d["source"], "pieces": sep, "settings": {}, "stage": "edit",
-                    "parent": clip["id"], "version": label.lower(),
-                    "steps": [{"pieces": step0, "rule": None}],
+                    "name": f"{base} - {label}", "source": x["file"], "pieces": sep, "settings": {}, "stage": "edit",
+                    "parent": clip["id"], "version": label.lower(), "steps": [{"pieces": [dict(p) for p in plist], "rule": None}],
                     "rule": {"interval": 0, "group": 1, "picks": [], "action": "", "hand": True, "scenes": True, "thin": True}})
                 self._mark(v["id"], rid)
                 entry["versions"].append(v["id"])
                 entry["notes"][label.lower()] = dict(notes, scenes=count, length=round(project_mod.step_length(sep), 2))
+                made += 1
+                tick(made / pairs_n)
             with self._file_lock:
                 dd = self.load(rid)
                 dd["shorts"].append(entry)
-                for s in dd["steps"]:
-                    if s["key"] == "edit":
-                        s["progress"] = round(k / len(picks), 3)
                 self._write(dd)
-        self._step(rid, "edit", state="done", progress=1.0, note="Nothing was rendered: open each one to check it.")
+        short = [n for s in self.load(rid)["shorts"] for n in s["notes"].values() if n["length"] < lmin - 0.5]
+        self._step(rid, "edit", state="done", progress=1.0,
+                   note="Nothing was rendered: open each one to check it." +
+                        (f" {len(short)} came out shorter than {int(lmin)} s: there were not enough good parts." if short else ""))
 
     def _mark(self, pid: str, rid: str) -> None:
         """Tag a project as made by this run (shown under Automation, not in the Edit list)."""

@@ -20,9 +20,11 @@ def judged(n, talk=(), loud=()):
 
 
 def test_settings_are_cleaned():
-    assert A.clean_settings({"shorts": 99, "length": 7, "versions": "x"}) == {"shorts": A.MAX_SHORTS, "length": 100, "versions": "both"}
-    assert A.clean_settings({"shorts": "2", "length": "60", "versions": "odd"}) == {"shorts": 2, "length": 60, "versions": "odd"}
-    assert A.clean_settings(None)["shorts"] == 3
+    c = A.clean_settings({"shorts": 99, "lmin": 200, "lmax": 120, "versions": "x"})
+    assert (c["shorts"], c["lmin"], c["lmax"], c["versions"], c["mode"]) == (A.MAX_SHORTS, 120, 120, "both", "movie")
+    old = A.clean_settings({"shorts": "2", "length": "100", "versions": "odd"})          # a run from 1.41: one exact length
+    assert (old["lmin"], old["lmax"], old["versions"]) == (90, 100, "odd")
+    assert A.clean_settings(None)["shorts"] == 3 and A.clean_settings({"mode": "clips"})["mode"] == "clips"
 
 
 def test_the_best_parts_are_chosen_and_never_overlap():
@@ -90,12 +92,64 @@ def test_a_run_goes_on_when_progress_cannot_be_saved(tmp_path, monkeypatch):
         home = tmp_path
     runs = A.Runs(St())
     d = {"id": "abcdef123456", "name": "x", "state": "running", "created": 1, "shorts": [],
-         "steps": [{"key": k, "name": n, "state": "waiting", "progress": 0.0, "note": ""} for k, n in A.STEPS]}
+         "steps": [{"key": k, "name": n, "state": "waiting", "progress": 0.0, "note": ""} for k, n, _w in A.STEPS["movie"]]}
     runs._write(d)
 
     def denied(*a, **k):
         raise PermissionError(5, "Access is denied")
     monkeypatch.setattr(cache, "atomic_write_json", denied)
     runs._step("abcdef123456", "scenes", progress=0.5)                     # no error
-    assert runs.load("abcdef123456")["steps"][1]["progress"] == 0.5        # the page sees it
+    step = {x["key"]: x for x in runs.load("abcdef123456")["steps"]}["scenes"]
+    assert step["progress"] == 0.5                                         # the page sees it
     assert runs.all()[0]["id"] == "abcdef123456"
+
+
+def test_titles_are_read_from_movie_file_names():
+    from editforge.analysis import movietype as M
+    assert M.parse_title("Civil.War.2024.1080p.BluRay.DDP5.1.x265.10bit-LAMA") == ("Civil War", 2024)
+    assert M.parse_title("2012.2009.720p.mkv") == ("2012", 2009)
+    assert M.parse_title("The Dark Knight (2008) [1080p]") == ("The Dark Knight", 2008)
+    assert M.parse_title("Heat 1080p x264")[0] == "Heat"
+
+
+def test_the_movie_type_from_wikipedia_text():
+    from editforge.analysis import movietype as M
+    pages = [
+        {"index": 1, "title": "Civil War", "extract": "A civil war is a war between organized groups within the same state."},
+        {"index": 2, "title": "Civil War (film)", "extract": "Civil War is a 2024 dystopian action film written and directed by Alex Garland. It stars Kirsten Dunst.",
+         "categories": [{"title": "Category:2024 action thriller films"}, {"title": "Category:American war films"}]},
+    ]
+    page = M.pick_page(pages, "Civil War", 2024)
+    assert page["title"] == "Civil War (film)"                      # the film, not the war
+    assert M.type_from_text(page["extract"].split(". ")[0], ["2024 action thriller films"]) == "action"
+    assert M.type_from_text("Notting Hill is a 1999 romantic comedy film", []) == "comedy"
+    assert M.type_from_text("Hereditary is a 2018 American supernatural horror film", []) == "horror"
+    assert M.type_from_text("Moonlight is a 2016 American coming-of-age drama film", []) == "drama"
+
+
+def test_without_internet_the_type_is_guessed_from_the_sound(monkeypatch):
+    from editforge.analysis import movietype as M
+
+    def offline(*a, **k):
+        raise OSError("no internet")
+    monkeypatch.setattr(M.urllib.request, "urlopen", offline)
+    assert M.from_wikipedia("Civil War", 2024) is None
+    loud = M.from_sound([0.1] * 100, [-30.0] * 90 + [-5.0] * 10)
+    talky = M.from_sound([0.9] * 60 + [0.0] * 40, [-30.0] * 100)
+    assert loud["type"] == "action" and talky["type"] == "drama" and loud["how"] == "sound"
+
+
+def test_overall_progress_and_time_left():
+    import time
+    d = {"state": "running", "started": time.time() - 60,
+         "steps": [{"weight": 0.5, "state": "done"}, {"weight": 0.5, "state": "running", "progress": 0.5}]}
+    f, eta = A.Runs.progress(d)
+    assert abs(f - 0.75) < 1e-6 and 15 <= eta <= 25                 # 60 s for 75 %: about 20 s to go
+    assert A.Runs.progress(dict(d, started=time.time() - 1))[1] is None     # too early to tell
+
+
+def test_a_range_keeps_anything_inside_it():
+    j = judged(240, talk=[(0, 120)])
+    odd, _ = P.odd_even([{"start": 0.0, "end": 120.0}])
+    fixed, notes = A.make_sense(P.thin_pieces(odd), j, 120.0, 60.0, 30.0)   # 30..60 s
+    assert 30.0 - 1 <= P.step_length(fixed) <= 60.0 + 0.01
