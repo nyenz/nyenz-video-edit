@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.42.0 — Automation: from your own clips, length ranges, the movie's type, faster scenes, exact progress
+* **Start from your own clips.** New automation now asks: *A movie* or *My clips*. With My clips you tick clips you made
+  in the app (Made clips) or add videos from your computer; each clip becomes one short, and the Edit steps run on it.
+  Nothing is taken from a movie, so a wrong part is never chosen.
+* **Length as a range** (0:45–1:00, 1:00–1:30, 1:30–2:00, 2:00–3:00): a short ends anywhere inside it, so good parts
+  are not cut and dull ones are not kept only to reach an exact time.
+* **The movie's type.** The title and year are read from the file name (Civil.War.2024.1080p... is "Civil War (2024)")
+  and Wikipedia is asked what kind of film it is (free, no account). Action: motion and loud moments count more; drama
+  and comedy: talking counts more; horror: sudden loud moments. Without internet (or when Wikipedia does not know it)
+  the type is guessed from the sound, so a run never waits or fails because of the internet.
+* **Scenes are found only in the best parts**, not in the whole movie: the movie is listened to first (seconds), the best
+  candidate parts are chosen from that, and only those are looked at for scenes and motion. If the whole movie was
+  already looked at before (Separate scenes), that is used at once. Every scene change used is put on its exact frame.
+* **Exact progress:** one percent for the whole run, a bar, and the time left ("about 4 min left"); every step shows its
+  own percent, and every step now moves (listening in 2-minute steps, scenes by the seconds read, editing per version).
+
 ## 1.41.1 — Automation no longer fails with 'Access is denied' on Windows
 * **Fixed:** an automation could fail at "Find the scenes" with "[WinError 5] Access is denied". It saved its progress
   to a file every second while the Home page read that same file, and Windows does not let a file be replaced while

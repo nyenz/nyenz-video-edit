@@ -447,6 +447,11 @@ async function createProject(dropped) {
   const bar = $("createProg");
   const prog = (k) => { bar.hidden = false; bar.firstChild.style.width = Math.round(k * 100) + "%"; };
   try {
+    if (H.phase === "auto" && !dropped) {                    // Automation: from a movie, or from clips you chose yourself
+      const how = await autoHow();
+      if (!how) return;
+      if (how === "clips") { await autoClips(); return; }
+    }
     const d = dropped ? await uploadFile(dropped, prog) : await chooseFile("video", prog);
     if (!d) return;
     if (!d.has_video && !d.has_audio) { toast("That file has no picture or sound to edit.", true); return; }
@@ -619,25 +624,94 @@ async function storagePanel() {
 })();
 
 // ------------------------------------------------------------------ Automation: shorts out of a movie, Clips and Edit done by the app
-const AUTO_LENGTHS = [["45", "0:45"], ["60", "1:00"], ["100", "1:40"], ["120", "2:00"], ["180", "3:00"]];
-async function newAuto(d) {
-  let shorts = "3", length = "100", versions = "both";
-  try { const o = JSON.parse(localStorage.getItem("ef.auto") || "{}"); shorts = o.shorts || shorts; length = o.length || length; versions = o.versions || versions; } catch (e) { /* off */ }
-  const name = el("input", { class: "input", placeholder: "From the file name", maxlength: "60", "aria-label": "Movie name" });
+const AUTO_RANGES = [["45-60", "0:45 – 1:00"], ["60-90", "1:00 – 1:30"], ["90-120", "1:30 – 2:00"], ["120-180", "2:00 – 3:00"]];
+function autoSaved() {
+  const o = { shorts: "3", range: "90-120", versions: "both" };
+  try { Object.assign(o, JSON.parse(localStorage.getItem("ef.auto") || "{}")); } catch (e) { /* off */ }
+  if (!AUTO_RANGES.some((r) => r[0] === o.range)) o.range = "90-120";
+  return o;
+}
+/** First question: from a movie, or from your own clips. */
+function autoHow() {
+  return dialogBox("New automation", [
+    el("p", { class: "hint", text: "Where should the shorts come from?" }),
+    el("div", { class: "auto-how" },
+      el("button", { type: "button", class: "auto-how-b", "data-how": "movie" }, icon("film"), el("b", { text: "A movie" }),
+        el("small", { text: "The app finds the best parts, cuts the clips and edits them." })),
+      el("button", { type: "button", class: "auto-how-b", "data-how": "clips" }, icon("scissors"), el("b", { text: "My clips" }),
+        el("small", { text: "You choose the clips (made in the app, or from your computer). Each becomes one short." }))),
+  ], [["Cancel", null, "ghost"]], (done, dlg) => {
+    for (const b of dlg.querySelectorAll(".auto-how-b")) b.addEventListener("click", () => done(b.dataset.how));
+  });
+}
+/** The settings, the same for both: name, how many (movie only), length range, versions. Resolves the body to send, or null. */
+async function autoSettings(mode, line) {
+  const o = autoSaved();
+  const name = el("input", { class: "input", placeholder: mode === "movie" ? "From the file name" : "Optional: the movie's name (for its type)", maxlength: "60", "aria-label": "Movie name" });
   const body = [
-    el("p", { class: "hint", text: d.name }),
+    el("p", { class: "hint", text: line }),
     el("div", { class: "field" }, el("span", { text: "Movie name" }), name),
-    el("div", { class: "field" }, el("span", { text: "How many shorts" }), segmented(["1", "2", "3", "4", "5", "6", "8", "10"].map((v) => [v, v]), shorts, (v) => { shorts = v; })),
-    el("div", { class: "field" }, el("span", { text: "Length of each" }), segmented(AUTO_LENGTHS, length, (v) => { length = v; })),
-    el("div", { class: "field" }, el("span", { text: "Versions" }), segmented([["both", "Odd and Even"], ["odd", "Odd only"]], versions, (v) => { versions = v; })),
-    el("p", { class: "note", text: "It finds the best parts by talking, loudness and motion, then makes the clips, the Odd / Even versions, removes every 4th second, fixes what the cuts broke and separates the scenes. Nothing is rendered: you check each one, then send it to Final." }),
-  ];
+    mode === "movie" ? el("div", { class: "field" }, el("span", { text: "How many shorts" }), segmented(["1", "2", "3", "4", "5", "6", "8", "10"].map((v) => [v, v]), o.shorts, (v) => { o.shorts = v; })) : null,
+    el("div", { class: "field" }, el("span", { text: "Length of each" }), segmented(AUTO_RANGES, o.range, (v) => { o.range = v; })),
+    el("div", { class: "field" }, el("span", { text: "Versions" }), segmented([["both", "Odd and Even"], ["odd", "Odd only"]], o.versions, (v) => { o.versions = v; })),
+    el("p", { class: "note", text: (mode === "movie" ? "It finds the movie's type and its best parts (talking, loud moments, action), makes the clips, " : "For each clip it makes ")
+      + "the Odd / Even versions, removes every 4th second, fixes what the cuts broke and separates the scenes. Each short ends anywhere inside the length you chose. Nothing is rendered: you check each one, then send it to Final." }),
+  ].filter(Boolean);
   const go = await dialogBox("New automation", body, [["Cancel", null, "ghost"], ["Start", () => true, "primary"]]);
-  if (!go) return;
-  try { localStorage.setItem("ef.auto", JSON.stringify({ shorts, length, versions })); } catch (e) { /* off */ }
-  await api("/api/auto", { method: "POST", json: { source: d.id, name: name.value.trim(), settings: { shorts: +shorts, length: +length, versions } } });
+  if (!go) return null;
+  try { localStorage.setItem("ef.auto", JSON.stringify(o)); } catch (e) { /* off */ }
+  const [lmin, lmax] = o.range.split("-").map(Number);
+  return { name: name.value.trim(), settings: { shorts: +o.shorts, lmin, lmax, versions: o.versions } };
+}
+async function newAuto(d) {
+  const b = await autoSettings("movie", d.name);
+  if (!b) return;
+  await api("/api/auto", { method: "POST", json: Object.assign({ source: d.id }, b) });
   toast("Started. It goes on by itself, also when you leave this page.");
   await loadAll();
+}
+/** From your own clips: tick made clips, or add videos from your computer. */
+async function autoClips() {
+  let made = [];
+  try { made = (await api("/api/clips/made")).clips; } catch (e) { toast(errText(e), true); return; }
+  const chosen = new Map();                                // file id -> name
+  const list = el("div", { class: "auto-pick" });
+  const count = el("span", { class: "note num" });
+  const paint = () => { count.textContent = chosen.size ? chosen.size + " chosen" : "None chosen"; };
+  const row = (file, name, sub, thumb) => {
+    const r = el("button", { type: "button", class: "auto-pick-row", "aria-pressed": "false" },
+      thumb ? el("img", { class: "thumb", alt: "", src: thumb, loading: "lazy" }) : el("span", { class: "thumb" }, icon("film")),
+      el("span", { class: "t" }, el("b", { class: "ellip", text: name }), el("small", { class: "num ellip", text: sub })),
+      el("span", { class: "tick" }, icon("check", "s")));
+    r.addEventListener("click", () => {
+      if (chosen.has(file)) chosen.delete(file); else chosen.set(file, name);
+      r.classList.toggle("on", chosen.has(file)); r.setAttribute("aria-pressed", String(chosen.has(file))); paint();
+    });
+    return r;
+  };
+  const none = el("p", { class: "hint", text: "No made clips yet. Add videos from your computer below." });
+  if (!made.length) list.append(none);
+  for (const c of made) list.append(row(c.file, c.name, fmtTime(c.length, 1) + " · " + (c.clipset_name || c.movie) + (c.in_use ? " · in use" : ""), thumbUrl(c.file, 0.5)));
+  const add = btn("Add a video from my computer", { icon: "plus", cls: "ghost", onclick: async () => {
+    try {
+      const d = await chooseFile("video"); if (!d) return;
+      const r = row(d.id, d.name, fmtTime(d.duration, 1) + " · from your computer", thumbUrl(d.id, 0.5));
+      if (chosen.has(d.id)) { toast("That one is in the list already."); return; }
+      none.remove(); list.prepend(r); r.click(); list.scrollTop = 0;
+    } catch (e) { toast(errText(e), true); }
+  } });
+  paint();
+  const ok = await dialogBox("Choose your clips", [el("p", { class: "hint", text: "Each clip you choose becomes one short." }), list, el("div", { class: "row between" }, add, count)],
+    [["Cancel", null, "ghost"], ["Next", () => true, "primary"]]);
+  if (!ok) return;
+  if (!chosen.size) { toast("Choose at least one clip.", true); return; }
+  const b = await autoSettings("clips", chosen.size + " clip" + (chosen.size > 1 ? "s" : "") + ": " + [...chosen.values()].slice(0, 3).join(", ") + (chosen.size > 3 ? " …" : ""));
+  if (!b) return;
+  try {
+    await api("/api/auto", { method: "POST", json: Object.assign({ sources: [...chosen.keys()] }, b) });
+    toast("Started. It goes on by itself, also when you leave this page.");
+    await loadAll();
+  } catch (e) { toast(errText(e), true); }
 }
 async function autoDo(r, act) {
   if (act === "delete" && !(await askYes("Delete '" + r.name + "'? The projects it made go to the trash of Edit, where you can restore them.", "Delete", true))) return;
@@ -652,6 +726,17 @@ function autoBar(f) {
   const bar = el("i"); bar.style.width = Math.round((f || 0) * 100) + "%";
   return el("span", { class: "prog" + (f ? "" : " wait") }, bar);
 }
+function autoLine(r) {
+  const st = r.settings, range = mss(st.lmin) + "–" + mss(st.lmax);
+  const kind = r.kind && r.kind.type ? " · " + r.kind.type[0].toUpperCase() + r.kind.type.slice(1) : "";
+  return r.movie + " · " + (st.mode === "clips" ? range + " each" : st.shorts + " × " + range) + (st.versions === "odd" ? " · Odd only" : "") + kind;
+}
+function etaText(s) {
+  if (s === null || s === undefined) return "working out the time left";
+  if (s < 45) return "less than a minute left";
+  const m = Math.round(s / 60);
+  return m < 60 ? "about " + m + " min left" : "about " + Math.floor(m / 60) + " h " + (m % 60) + " min left";
+}
 function autoCard(r) {
   const [label, cls] = autoState(r), busy = r.state === "running" || r.state === "waiting";
   const steps = el("ol", { class: "auto-steps" });
@@ -659,7 +744,7 @@ function autoCard(r) {
     const ic = s.state === "done" ? "check" : s.state === "failed" ? "warn" : s.state === "running" && busy ? "clock" : null;
     steps.append(el("li", { class: "auto-step " + (busy || s.state !== "running" ? s.state : "waiting") },
       el("span", { class: "auto-dot" }, ic ? icon(ic, "s") : null),
-      el("span", { class: "t" }, el("b", { text: s.name }), s.note ? el("small", { text: s.note }) : null),
+      el("span", { class: "t" }, el("b", { text: s.name + (s.state === "running" && busy ? " · " + Math.floor((s.progress || 0) * 100) + " %" : "") }), s.note ? el("small", { text: s.note }) : null),
       s.state === "running" && busy ? autoBar(s.progress) : null));
   }
   const acts = el("div", { class: "row" });
@@ -669,7 +754,7 @@ function autoCard(r) {
   const shorts = el("div", { class: "auto-shorts" });
   for (const s of r.shorts) {
     const row = el("div", { class: "auto-short" },
-      el("div", { class: "t" }, el("b", { class: "ellip", text: s.name }), el("small", { class: "num", text: "From " + mss(s.start) + " to " + mss(s.end) + " of the movie" })));
+      el("div", { class: "t" }, el("b", { class: "ellip", text: s.name }), el("small", { class: "num", text: r.settings.mode === "clips" ? "Your clip, " + mss(s.end - s.start) + " long" : "From " + mss(s.start) + " to " + mss(s.end) + " of the movie" })));
     if (s.clip_ok) row.append(btn("Clip", { icon: "scissors", cls: "sm ghost", title: "The whole part of the movie (make other versions from it by hand)", onclick: () => { location.href = "/edit?p=" + s.clip; } }));
     for (const v of s.versions) {
       const n = (s.notes || {})[v.version] || {};
@@ -680,9 +765,13 @@ function autoCard(r) {
   }
   return el("div", { class: "auto-run" },
     el("div", { class: "auto-head" },
-      el("div", { class: "t" }, el("b", { class: "ellip", text: r.name }), el("small", { class: "ellip", text: r.movie + " · " + r.settings.shorts + " × " + mss(r.settings.length) + (r.settings.versions === "odd" ? " · Odd only" : "") })),
+      el("div", { class: "t" }, el("b", { class: "ellip", text: r.name }), el("small", { class: "ellip", text: autoLine(r) })),
       el("span", { class: "pill" + cls, text: label }), acts),
     r.error ? el("p", { class: "auto-err", text: r.error }) : null,
+    busy ? el("div", { class: "auto-total" },
+      el("span", { class: "auto-pct num", text: r.state === "waiting" ? "Waiting" : Math.floor((r.overall || 0) * 100) + " %" }),
+      autoBar(r.state === "waiting" ? 0 : Math.max(0.005, r.overall || 0)),
+      el("span", { class: "note num", text: r.state === "waiting" ? "another automation is working first" : etaText(r.eta) })) : null,
     steps, r.shorts.length ? shorts : null);
 }
 function renderAuto() {
@@ -690,7 +779,7 @@ function renderAuto() {
   $("libFilter").hidden = true;
   $("createRow").hidden = false; $("fromClip").hidden = true;
   $("createTitle").textContent = "New automation";
-  $("createLine").textContent = "Choose a movie. The app picks the best parts and does Clips and Edit for you. Nothing is rendered: you check each short.";
+  $("createLine").textContent = "From a movie (the app picks the best parts) or from your own clips. It does Clips and Edit for you; nothing is rendered: you check each short.";
   $("projTitle").hidden = false; $("projTitle").textContent = "Automations";
   $("trashBtn").hidden = true; $("emptyTrash").hidden = true;
   const q = H.q.toLowerCase(), list = H.runs.filter((r) => !q || r.name.toLowerCase().includes(q) || r.movie.toLowerCase().includes(q));

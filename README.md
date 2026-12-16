@@ -114,10 +114,11 @@ Exact (default): frame-accurate, the picture is re-encoded. `--fast-cuts`: no re
 2. **Edit** (second tab): From a made clip, cut into pieces, patterns, steps, sound and look. New video from step 1 keeps your first cut for another video.
 3. **Final** (third tab): your exported videos.
 
-**Automation** (fourth tab) does Clips and Edit for you: choose a movie, how many shorts and how long each, press Start. It picks
-the best parts (talking, loud moments, action), makes each clip with its Odd and Even versions, removes every 4th second, puts back
-what the cuts broke, drops dull seconds, finishes cut sentences, fits the length and separates the scenes. Nothing is rendered:
-open each version, check it, then send it to Final. It all runs on your computer.
+**Automation** (fourth tab) does Clips and Edit for you. Start from **a movie** (it finds the movie's type on Wikipedia, or
+from the sound, and picks the best parts: talking, loud moments, action) or from **your own clips** (each becomes one short).
+It makes the Odd and Even versions, removes every 4th second, puts back what the cuts broke, drops dull seconds, finishes cut
+sentences, fits each short inside the length range you chose and separates the scenes, showing the percent done and the time
+left. Nothing is rendered: open each version, check it, then send it to Final. Only the movie type uses the internet.
 
 ## Frame: shape, layers, size, position, mask
 Editor > **Frame**. Pick a shape (16:9, 9:16, 1:1, 4:5, 2.35:1 and more). The background layer is the same video, blurred (or black/white).

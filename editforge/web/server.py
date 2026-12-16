@@ -2400,7 +2400,9 @@ class Handler(BaseHTTPRequestHandler):
                 data = self._read_json()
                 if data is None:
                     return
-                self._json({"run": self.state.auto.start(str(data.get("source") or ""), data.get("settings"), str(data.get("name") or ""))}, 201)
+                srcs = data.get("sources") if isinstance(data.get("sources"), list) else None
+                self._json({"run": self.state.auto.start(str(data.get("source") or ""), data.get("settings"), str(data.get("name") or ""),
+                                                         [str(x) for x in srcs] if srcs else None)}, 201)
             elif re.fullmatch(r"/api/auto/[0-9a-f]{12}/(stop|again|delete)", path):
                 data = self._read_json()
                 if data is None:

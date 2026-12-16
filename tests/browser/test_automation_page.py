@@ -55,8 +55,9 @@ def test_automation_from_home_to_the_edit_page(live, page, film_id):
     rid = live.call("GET", "/api/auto")["runs"][0]["id"]
     run = wait_done(live, rid)
     assert run["state"] == "done", run.get("error")
-    assert run["settings"] == {"shorts": 2, "length": 45, "versions": "both"}
-    assert run["name"] == "The Test Film 2024"                                              # the title comes from the file name
+    assert run["settings"] == {"shorts": 2, "lmin": 45, "lmax": 60, "versions": "both", "mode": "movie"}
+    assert run["name"] == "The Test Film (2024)"                                            # the title and year come from the file name
+    assert run["kind"]["type"] in ("action", "horror", "comedy", "drama", "mixed")
     assert [s["state"] for s in run["steps"]] == ["done"] * 4
     assert run["shorts"] and all(len(s["versions"]) == 2 for s in run["shorts"])
     # the page shows it as ready, with every step ticked, without a reload
@@ -84,7 +85,7 @@ def test_automation_from_home_to_the_edit_page(live, page, film_id):
 
 
 def test_stop_again_and_delete(live, page, film_id):
-    rid = live.call("POST", "/api/auto", {"source": film_id, "settings": {"shorts": 1, "length": 45, "versions": "odd"}})["run"]["id"]
+    rid = live.call("POST", "/api/auto", {"source": film_id, "settings": {"shorts": 1, "lmin": 45, "lmax": 60, "versions": "odd"}})["run"]["id"]
     live.call("POST", f"/api/auto/{rid}/stop", {})
     run = wait_done(live, rid)
     assert run["state"] == "stopped" and run["error"]
@@ -102,4 +103,43 @@ def test_stop_again_and_delete(live, page, film_id):
     projs = {p["id"]: p for p in live.call("GET", "/api/projects")["projects"]}
     for pid in made:                                                   # in the trash of Edit, where they can be restored
         assert projs[pid]["trashed"] and not projs[pid]["auto"]
+    assert not page.errors, page.errors
+
+
+def test_from_my_own_clips(live, page, film_id):
+    """New automation -> My clips -> tick clips (one added 'from the computer') -> each clip becomes one short."""
+    page.goto(f"{live.base}/?phase=auto")
+    page.wait_for_selector("#create")
+    page.evaluate("(id) => { window.chooseFile = async () => ({ id, name: 'My clip.webm', duration: 90, has_video: true, has_audio: true }); }", film_id)
+    page.click("#create")
+    page.locator(".auto-how-b", has_text="My clips").click()
+    page.wait_for_selector(".dialog >> text=Choose your clips")
+    page.locator(".dialog button", has_text="Add a video from my computer").click()
+    page.wait_for_selector(".auto-pick-row.on")
+    assert "1 chosen" in page.locator(".dialog").inner_text()
+    page.locator(".dialog button", has_text="Next").click()
+    page.wait_for_selector(".dialog >> text=Length of each")
+    assert page.locator(".dialog >> text=How many shorts").count() == 0          # one short per clip
+    page.locator(".dialog button", has_text="0:45").click()
+    page.locator(".dialog button", has_text="Start").click()
+    page.wait_for_function("() => H.runs.length && H.runs[0].settings.mode === 'clips'", timeout=15000)
+    rid = live.call("GET", "/api/auto")["runs"][0]["id"]
+    run = wait_done(live, rid)
+    assert run["state"] == "done", run.get("error")
+    assert [s["key"] for s in run["steps"]] == ["listen", "type", "scenes", "edit"]
+    assert len(run["shorts"]) == 1 and run["shorts"][0]["start"] == 0 and len(run["shorts"][0]["versions"]) == 2
+    for v in run["shorts"][0]["versions"]:
+        assert v["length"] <= 60.01
+    page.wait_for_selector(".auto-short >> text=Your clip")
+    assert not page.errors, page.errors
+
+
+def test_progress_shows_percent_and_time_left(live, page):
+    page.goto(f"{live.base}/?phase=auto")
+    page.wait_for_selector("#create")
+    txt = page.evaluate("""() => autoCard({ id: "aaaaaaaaaaaa", name: "X", movie: "x.mkv", state: "running", overall: 0.4237, eta: 250, error: "",
+        settings: { mode: "movie", shorts: 3, lmin: 90, lmax: 120, versions: "both" }, shorts: [],
+        steps: [{ key: "listen", name: "Listen to the movie", state: "done", progress: 1, note: "" },
+                { key: "scenes", name: "Find the scenes in the best parts", state: "running", progress: 0.512, note: "" }] }).innerText""")
+    assert "42 %" in txt and "about 4 min left" in txt and "Find the scenes in the best parts · 51 %" in txt and "1:30–2:00" in txt
     assert not page.errors, page.errors
