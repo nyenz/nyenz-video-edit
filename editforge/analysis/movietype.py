@@ -102,17 +102,28 @@ def pick_page(pages: List[Dict[str, Any]], title: str, year: Optional[int]) -> O
     return best
 
 
+def film_name(page: str) -> str:
+    """'Riddick (film)' -> 'Riddick'; 'Heat (1995 film)' -> 'Heat'."""
+    return re.sub(r"\s*\((?:[^()]*\s)?film\)$", "", str(page or "")).strip()
+
+
 def from_wikipedia(title: str, year: Optional[int], timeout: float = TIMEOUT) -> Optional[Dict[str, Any]]:
     """{'type', 'how': 'wikipedia', 'page', 'line'} or None (not found, or no internet)."""
-    if not title.strip():
-        return None
-    q = f"{title} {year} film" if year else f"{title} film"
     try:
-        data = _get({"action": "query", "generator": "search", "gsrsearch": q, "gsrlimit": 5, "gsrnamespace": 0,
-                     "prop": "extracts|categories", "exintro": 1, "explaintext": 1, "exlimit": "max", "cllimit": "max",
-                     "clshow": "!hidden", "redirects": 1}, timeout)
+        return lookup(title, year, timeout)
     except Exception:  # noqa: BLE001 - no internet, the site busy, a changed answer: the sound is used instead
         return None
+
+
+def lookup(title: str, year: Optional[int], timeout: float = TIMEOUT) -> Optional[Dict[str, Any]]:
+    """Like from_wikipedia, but an error reaching Wikipedia is raised (so the caller can stop trying other names)."""
+    if not title.strip():
+        return None
+    words = title.split()
+    q = " ".join(words[:10]) + (f" {year}" if year else "") + " film"
+    data = _get({"action": "query", "generator": "search", "gsrsearch": q, "gsrlimit": 5, "gsrnamespace": 0,
+                 "prop": "extracts|categories", "exintro": 1, "explaintext": 1, "exlimit": "max", "cllimit": "max",
+                 "clshow": "!hidden", "redirects": 1}, timeout)
     pages = (data.get("query") or {}).get("pages") or []
     if isinstance(pages, dict):
         pages = list(pages.values())

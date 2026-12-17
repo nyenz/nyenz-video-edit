@@ -1229,7 +1229,7 @@ svg.vline .vl-dot:hover { r: 6; fill: var(--amber); }
 .auto-head small, .auto-short small { color: var(--muted); font-size: 12px; }
 .pill.bad { background: #3d1d22; color: #ff9aa2; }
 .auto-err { margin: 0; padding: 8px 10px; border-radius: var(--r-s); background: rgba(242, 85, 90, .1); color: #ffb3b6; font-size: 13px; }
-.auto-steps { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px; }
+.auto-steps { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(128px, 1fr)); gap: 6px; }
 .auto-step { display: flex; flex-direction: column; gap: 6px; padding: 9px 10px; border-radius: var(--r-m); background: var(--sunk); border: 1px solid var(--line-soft); transition: border-color .2s, background .2s; }
 .auto-step > .auto-dot { width: 20px; height: 20px; border-radius: 50%; display: grid; place-items: center; background: var(--panel); color: var(--faint); border: 1px solid var(--line); }
 .auto-step .t { display: flex; flex-direction: column; min-width: 0; }
@@ -1267,3 +1267,13 @@ svg.vline .vl-dot:hover { r: 6; fill: var(--amber); }
 .auto-pick-row small { color: var(--muted); font-size: 12px; }
 .auto-pick-row .tick { width: 20px; height: 20px; border-radius: 50%; border: 1px solid var(--line); display: grid; place-items: center; color: transparent; flex: none; transition: all .15s; }
 .auto-pick-row.on .tick { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+.auto-movie { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: var(--r-m); background: var(--sunk);
+  border: 1px solid var(--line-soft); color: var(--amber, #f3b74f); }
+.auto-movie.known { color: var(--green); }
+.auto-movie .t { display: flex; flex-direction: column; min-width: 0; flex: 1; color: var(--ink); }
+.auto-movie b { font-size: 13px; font-weight: 600; }
+.auto-movie small { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.auto-step { padding: 8px 9px; }
+.auto-step b { font-size: 12px; }
+.auto-step small { font-size: 11px; line-height: 1.35; }
+.auto-step small { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
