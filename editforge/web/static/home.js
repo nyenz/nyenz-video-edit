@@ -675,10 +675,12 @@ async function autoClips() {
   let made = [];
   try { made = (await api("/api/clips/made")).clips; } catch (e) { toast(errText(e), true); return; }
   const chosen = new Map();                                // file id -> name
+  const movies = new Map();                                // file id -> the movie it was cut from (to recognise it)
   const list = el("div", { class: "auto-pick" });
   const count = el("span", { class: "note num" });
   const paint = () => { count.textContent = chosen.size ? chosen.size + " chosen" : "None chosen"; };
-  const row = (file, name, sub, thumb) => {
+  const row = (file, name, sub, thumb, movie) => {
+    if (movie) movies.set(file, movie);
     const r = el("button", { type: "button", class: "auto-pick-row", "aria-pressed": "false" },
       thumb ? el("img", { class: "thumb", alt: "", src: thumb, loading: "lazy" }) : el("span", { class: "thumb" }, icon("film")),
       el("span", { class: "t" }, el("b", { class: "ellip", text: name }), el("small", { class: "num ellip", text: sub })),
@@ -691,7 +693,7 @@ async function autoClips() {
   };
   const none = el("p", { class: "hint", text: "No made clips yet. Add videos from your computer below." });
   if (!made.length) list.append(none);
-  for (const c of made) list.append(row(c.file, c.name, fmtTime(c.length, 1) + " · " + (c.clipset_name || c.movie) + (c.in_use ? " · in use" : ""), thumbUrl(c.file, 0.5)));
+  for (const c of made) list.append(row(c.file, c.name, fmtTime(c.length, 1) + " · " + (c.clipset_name || c.movie) + (c.in_use ? " · in use" : ""), thumbUrl(c.file, 0.5), c.movie || c.clipset_name));
   const add = btn("Add a video from my computer", { icon: "plus", cls: "ghost", onclick: async () => {
     try {
       const d = await chooseFile("video"); if (!d) return;
@@ -708,7 +710,8 @@ async function autoClips() {
   const b = await autoSettings("clips", chosen.size + " clip" + (chosen.size > 1 ? "s" : "") + ": " + [...chosen.values()].slice(0, 3).join(", ") + (chosen.size > 3 ? " …" : ""));
   if (!b) return;
   try {
-    await api("/api/auto", { method: "POST", json: Object.assign({ sources: [...chosen.keys()] }, b) });
+    const hints = [...new Set([...chosen.keys()].map((f) => movies.get(f)).filter(Boolean))];
+    await api("/api/auto", { method: "POST", json: Object.assign({ sources: [...chosen.keys()], hints }, b) });
     toast("Started. It goes on by itself, also when you leave this page.");
     await loadAll();
   } catch (e) { toast(errText(e), true); }
@@ -732,6 +735,32 @@ function autoBar(f) {
   const bar = el("i"); bar.style.width = Math.round((f || 0) * 100) + "%";
   return el("span", { class: "prog" + (f ? "" : " wait") }, bar);
 }
+/** What the movie was recognised as (or that it was not), with a way to give its name. */
+function autoMovie(r) {
+  const k = r.kind;
+  if (!k || !k.type || r.trashed) return null;
+  const known = k.how === "wikipedia";
+  const busy = r.state === "running" || r.state === "waiting";
+  const typeName = k.type[0].toUpperCase() + k.type.slice(1);
+  return el("div", { class: "auto-movie" + (known ? " known" : "") },
+    icon(known ? "check" : "warn", "s"),
+    el("span", { class: "t" },
+      el("b", { text: known ? "Recognised: " + k.page : "Movie not recognised" }),
+      el("small", { text: known ? typeName + " movie (from Wikipedia)" + (k.line ? " · " + k.line : "")
+        : "Type guessed from the sound: " + typeName + "." + (k.tried && k.tried.length ? " Looked for: " + k.tried.join(", ") + "." : "") })),
+    busy ? null : btn(known ? "Not this movie?" : "Give its name", { icon: "edit", cls: "sm ghost", onclick: () => autoName(r) }));
+}
+async function autoName(r) {
+  const input = el("input", { class: "input", placeholder: "For example: Riddick 2013", maxlength: "80", value: r.title ? r.title + (r.year ? " " + r.year : "") : "" });
+  const go = await dialogBox("Which movie is it?", [el("p", { class: "hint", text: "The movie's name, and its year if you know it. It is looked up on Wikipedia." }), input],
+    [["Cancel", null, "ghost"], ["Look it up", () => input.value.trim(), "primary"]], () => setTimeout(() => input.focus(), 30));
+  if (!go) return;
+  try {
+    const run = (await api("/api/auto/" + r.id + "/identify", { method: "POST", json: { name: go } })).run;
+    toast(run.kind && run.kind.how === "wikipedia" ? "Recognised: " + run.kind.page + ". Press Run again to edit with it." : "Wikipedia does not know '" + go + "'. Try the exact title and year.", !(run.kind && run.kind.how === "wikipedia"));
+    await loadAll();
+  } catch (e) { toast(errText(e), true); }
+}
 function autoLine(r) {
   const st = r.settings, range = mss(st.lmin) + "–" + mss(st.lmax);
   const kind = r.kind && r.kind.type ? " · " + r.kind.type[0].toUpperCase() + r.kind.type.slice(1) : "";
@@ -750,7 +779,7 @@ function autoCard(r) {
     const ic = s.state === "done" ? "check" : s.state === "failed" ? "warn" : s.state === "running" && busy ? "clock" : null;
     steps.append(el("li", { class: "auto-step " + (busy || s.state !== "running" ? s.state : "waiting") },
       el("span", { class: "auto-dot" }, ic ? icon(ic, "s") : null),
-      el("span", { class: "t" }, el("b", { text: s.name + (s.state === "running" && busy ? " · " + Math.floor((s.progress || 0) * 100) + " %" : "") }), s.note ? el("small", { text: s.note }) : null),
+      el("span", { class: "t" }, el("b", { text: s.name + (s.state === "running" && busy ? " · " + Math.floor((s.progress || 0) * 100) + " %" : "") }), s.note ? el("small", { text: s.note, title: s.note }) : null),
       s.state === "running" && busy ? autoBar(s.progress) : null));
   }
   const acts = el("div", { class: "row" });
@@ -768,7 +797,10 @@ function autoCard(r) {
     if (s.clip_ok) row.append(btn("Clip", { icon: "scissors", cls: "sm ghost", title: "The whole part of the movie (make other versions from it by hand)", onclick: () => { location.href = "/edit?p=" + s.clip; } }));
     for (const v of s.versions) {
       const n = (s.notes || {})[v.version] || {};
-      const tip = "Put back " + (n.back || 0) + " cut seconds, dropped " + ((n.dropped || 0) + (n.fit_out || 0)) + " dull ones, finished " + (n.finished || 0) + " sentences, " + (n.scenes || 0) + " scenes.";
+      const tip = n.flashes !== undefined
+        ? "Finished " + (n.finished || 0) + " sentences, " + (n.beats || 0) + " action hits given their before and after, " + (n.dead || 0) + " dead shots removed, "
+          + (n.openings || 0) + " scene openings given back, " + (n.flashes || 0) + " flashes removed." + (n.cut_sentences ? " " + n.cut_sentences + " sentence(s) still cut." : "")
+        : "Put back " + (n.back || 0) + " cut seconds, dropped " + ((n.dropped || 0) + (n.fit_out || 0)) + " dull ones, finished " + (n.finished || 0) + " sentences, " + (n.scenes || 0) + " scenes.";
       row.append(btn(v.name.split(" - ").pop() + " · " + mss(v.length), { icon: "layers", cls: "sm", title: tip + " Open it to check.", onclick: () => { location.href = "/edit?p=" + v.id; } }));
     }
     shorts.append(row);
@@ -778,6 +810,7 @@ function autoCard(r) {
       el("div", { class: "t" }, el("b", { class: "ellip", text: r.name }), el("small", { class: "ellip", text: autoLine(r) })),
       el("span", { class: "pill" + cls, text: label }), acts),
     r.error ? el("p", { class: "auto-err", text: r.error }) : null,
+    autoMovie(r),
     busy ? el("div", { class: "auto-total" },
       el("span", { class: "auto-pct num", text: r.state === "waiting" ? "Waiting" : Math.floor((r.overall || 0) * 100) + " %" }),
       autoBar(r.state === "waiting" ? 0 : Math.max(0.005, r.overall || 0)),

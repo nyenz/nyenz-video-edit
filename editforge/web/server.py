@@ -2416,8 +2416,9 @@ class Handler(BaseHTTPRequestHandler):
                 if data is None:
                     return
                 srcs = data.get("sources") if isinstance(data.get("sources"), list) else None
+                hints = data.get("hints") if isinstance(data.get("hints"), list) else None
                 self._json({"run": self.state.auto.start(str(data.get("source") or ""), data.get("settings"), str(data.get("name") or ""),
-                                                         [str(x) for x in srcs] if srcs else None)}, 201)
+                                                         [str(x) for x in srcs] if srcs else None, [str(x) for x in hints] if hints else None)}, 201)
             elif re.fullmatch(r"/api/activity/stop/(scenes|copy)/[0-9A-Za-z._-]{4,120}", path):
                 if self._read_json() is None:
                     return
@@ -2433,6 +2434,11 @@ class Handler(BaseHTTPRequestHandler):
                         except OSError:
                             continue
                 self._json({"stopped": bool(done)})
+            elif re.fullmatch(r"/api/auto/[0-9a-f]{12}/identify", path):
+                data = self._read_json()
+                if data is None:
+                    return
+                self._json({"run": self.state.auto.identify(path.split("/")[3], str(data.get("name") or ""))})
             elif re.fullmatch(r"/api/auto/[0-9a-f]{12}/(stop|again|delete|restore|purge)", path):
                 data = self._read_json()
                 if data is None:

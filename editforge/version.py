@@ -1,4 +1,4 @@
 """Version information for EditForge."""
 
-__version__ = "1.42.1"
+__version__ = "1.43.0"
 APP_NAME = "Nyenz Edit"

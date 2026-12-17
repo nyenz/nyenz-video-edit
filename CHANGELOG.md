@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.43.0 — Automation edits like an editor: it understands the scenes, makes the edit make sense, checks the flow
+* **New stages** (in this order): Listen → **Recognise the movie** → Find the scenes → **Understand the scenes** →
+  Odd / Even, every 4th second → **Make it make sense** → **Check the flow**.
+* **Understand the scenes:** every clip is split into its shots, the shots into places (scenes), and it finds every whole
+  sentence, every action hit (a gunshot, a punch, a crash: a sudden loud moment) and every dead shot (nobody talks, no
+  hit, and the picture is black, or frozen and quiet). A quiet build-up where something still moves is *not* dead.
+* **Make it make sense** (after the Odd / Even and every-4th-second cuts):
+  - a sentence is kept whole or left out whole, never cut in the middle;
+  - an action hit keeps the moment before it (the aim, the swing) and after it (the reaction);
+  - dead shots go; a place that is used gets its opening shot back when the cuts had removed it, so you know where you are;
+  - cut points move onto the real shot changes nearby; a flash of a shot (under half a second) at a cut goes, or, when a
+    sentence or hit is in it, a little more of that shot is taken;
+  - the length is fitted inside your range with whole pieces only (the least important go first); when it is too short,
+    the best removed seconds (never dead ones) and whole sentences come back.
+* **Check the flow:** each version is checked for sentences still cut, flashes and the length; what is left is shown.
+* The removed seconds stay in the Edit page as switched-off sections, so you can put any back by hand.
+* **Recognise the movie:** a run now shows what it recognised ("Recognised: Riddick (film)", from Wikipedia) or that it
+  did not, and what it looked for. With your own clips it also tries the movie each made clip was cut from and the
+  clips' names. **Give its name / Not this movie?** looks up the name you type; Run again then edits with it.
+* Built from studying a hand-made short: none of its cuts falls inside a sentence, scenes open on a shot that shows the
+  place, and action is cut fast with each hit kept whole.
+
 ## 1.42.1 — Stop anything in Activity; Automation has a trash (restore with its projects)
 * **Activity: everything that works can be stopped.** "Finding scenes" now has **Stop** (before, only scenes for an
   Edit project could be stopped), and "Making a light copy" has **Pause** (the parts already made are kept; it carries

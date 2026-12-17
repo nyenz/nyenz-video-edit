@@ -58,11 +58,13 @@ def test_automation_from_home_to_the_edit_page(live, page, film_id):
     assert run["settings"] == {"shorts": 2, "lmin": 45, "lmax": 60, "versions": "both", "mode": "movie"}
     assert run["name"] == "The Test Film (2024)"                                            # the title and year come from the file name
     assert run["kind"]["type"] in ("action", "horror", "comedy", "drama", "mixed")
-    assert [s["state"] for s in run["steps"]] == ["done"] * 4
+    assert [s["key"] for s in run["steps"]] == ["listen", "type", "scenes", "understand", "edit", "sense", "check"]
+    assert [s["state"] for s in run["steps"]] == ["done"] * 7
     assert run["shorts"] and all(len(s["versions"]) == 2 for s in run["shorts"])
     # the page shows it as ready, with every step ticked, without a reload
     page.wait_for_selector(".auto-run .pill >> text=Ready to check", timeout=15000)
-    assert page.locator(".auto-step.done").count() == 4
+    assert page.locator(".auto-step.done").count() == 7
+    page.wait_for_selector(".auto-movie")                                              # what the movie was recognised as (or not)
     # the quiet middle (30..60 s) is left out of every version
     for s in run["shorts"]:
         for v in s["versions"]:
@@ -166,7 +168,7 @@ def test_from_my_own_clips(live, page, film_id):
     rid = live.call("GET", "/api/auto")["runs"][0]["id"]
     run = wait_done(live, rid)
     assert run["state"] == "done", run.get("error")
-    assert [s["key"] for s in run["steps"]] == ["listen", "type", "scenes", "edit"]
+    assert [s["key"] for s in run["steps"]] == ["listen", "type", "scenes", "understand", "edit", "sense", "check"]
     assert len(run["shorts"]) == 1 and run["shorts"][0]["start"] == 0 and len(run["shorts"][0]["versions"]) == 2
     for v in run["shorts"][0]["versions"]:
         assert v["length"] <= 60.01
@@ -195,3 +197,26 @@ def test_activity_can_stop_finding_scenes_and_pause_a_light_copy(live, film_id):
         assert live.call("POST", items[0]["stop"], {})["stopped"] is True
         assert live.state.scenes.status(src)["state"] != "running"
     assert live.call("POST", "/api/activity/stop/copy/nothing-here.480p.mp4", {})["stopped"] is False
+
+
+def test_give_the_movie_its_name(live, page, film_id, monkeypatch):
+    """A run that did not recognise its movie: 'Give its name' looks it up (Wikipedia faked here) and shows it."""
+    from editforge.analysis import movietype
+    rid = live.call("POST", "/api/auto", {"source": film_id, "settings": {"shorts": 1, "lmin": 45, "lmax": 60, "versions": "odd"}})["run"]["id"]
+    wait_done(live, rid)
+    asked = []
+
+    def fake(title, year, timeout=8.0):
+        asked.append((title, year))
+        return {"type": "action", "how": "wikipedia", "page": "Riddick (film)", "line": "Riddick is a 2013 science fiction action film"}
+    monkeypatch.setattr(movietype, "lookup", fake)
+    page.goto(f"{live.base}/?phase=auto")
+    card = page.locator(".auto-run").filter(has=page.locator(".auto-movie")).first
+    card.locator(".auto-movie button").click()
+    page.locator(".dialog input").fill("Riddick 2013")
+    page.locator(".dialog button", has_text="Look it up").click()
+    page.wait_for_selector(".auto-movie.known >> text=Recognised: Riddick (film)")
+    assert asked == [("Riddick", 2013)]
+    run = next(r for r in live.call("GET", "/api/auto")["runs"] if r["id"] == rid)
+    assert run["name"] == "Riddick" and run["kind"]["type"] == "action"
+    assert not page.errors, page.errors
