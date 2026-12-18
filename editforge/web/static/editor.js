@@ -2169,6 +2169,49 @@ function talkLabel() {
   const lab = $("talkBtn") && $("talkBtn").querySelector("span"); if (!lab || !S.proj) return;
   const n = selList().length; lab.textContent = n > 1 ? "Finish the sentences (" + n + " chosen)" : "Finish the sentences";
 }
+/** Improve on the selected sections: the part around them is looked at and listened to, then one rule is used.
+ *  The result replaces that stretch (removed seconds stay, switched off); Ctrl+Z undoes it. */
+async function improveSel(how) {
+  if (locked()) { lockedNote(); return; }
+  const all = S.proj.pieces, D = S.info.duration;
+  const sel = selList();
+  if (!sel.length) { toast("Select the sections to improve first.", true); return; }
+  const idx = sel.map((p) => all.indexOf(p)).filter((i) => i >= 0).sort((a, b) => a - b);
+  const i0 = idx[0], i1 = idx[idx.length - 1];
+  const region = all.slice(i0, i1 + 1);
+  if (region.some((p) => p.reverse || (p.speed && Math.abs(p.speed - 1) > 1e-6))) { toast("Improve works on forward sections at normal speed. Leave out the sped-up or backwards ones.", true); return; }
+  const rs = Math.min(...region.map((p) => p.start)), re = Math.max(...region.map((p) => p.end));
+  const others = all.filter((p, i) => (i < i0 || i > i1) && !p.off);
+  const lo = Math.max(0, rs - 6, ...others.filter((p) => p.end <= rs + 0.01).map((p) => p.end));
+  const hi = Math.min(D, re + 6, ...others.filter((p) => p.start >= re - 0.01).map((p) => p.start));
+  let seconds = null;
+  if (how === "fit") {
+    const now = region.filter((p) => !p.off).reduce((t, p) => t + (p.end - p.start), 0);
+    const input = el("input", { class: "input", type: "number", min: "1", max: "600", step: "0.5", value: String(Math.max(1, Math.round(now * 0.8))) });
+    const go = await dialogBox("Fit to how many seconds?", [el("p", { class: "hint", text: "Now " + now.toFixed(1) + " s. Whole pieces only: no sentence is cut." }), input],
+      [["Cancel", null, "ghost"], ["Fit", () => input.value, "primary"]], () => setTimeout(() => input.select(), 30));
+    if (!go) return;
+    seconds = +go;
+    if (!(seconds > 0)) return;
+  }
+  const names = { sense: "Making it make sense", words: "Finishing the words", smooth: "Smoothing", tighten: "Tightening", breathe: "Letting it breathe", fit: "Fitting" };
+  toast(names[how] + "… (looking at " + Math.round(hi - lo) + " s)");
+  let r;
+  try {
+    r = await api("/api/improve", { method: "POST", json: { input: S.proj.source, how, seconds, lo, hi, sel: region.map((p) => [p.start, p.end, !!p.off]) } });
+  } catch (e) { toast(errText(e), true); return; }
+  if (S.proj.pieces !== all || all.slice(i0, i1 + 1).some((p, k) => p !== region[k])) { toast("The sections changed while it was looking. Try again.", true); return; }
+  const tpl = Object.assign({}, region.find((p) => !p.off) || region[0]);
+  delete tpl.unit;
+  const fresh = r.pieces.map((q) => Object.assign({}, tpl, { start: q.start, end: q.end, off: !!q.off }));
+  if (!fresh.some((q) => !q.off)) { toast("Nothing would be left, so nothing was changed.", true); return; }
+  const ok = change(() => {
+    all.splice(i0, i1 - i0 + 1, ...fresh);
+    S.sel = new Set(fresh.filter((q) => !q.off)); S.anchor = fresh.find((q) => !q.off) || null;
+  });
+  if (ok) toast(r.note + " (" + r.before.toFixed(1) + " s → " + r.after.toFixed(1) + " s) Ctrl+Z undoes it.");
+}
+
 async function finishSentences(ps) {
   if (Talk.busy) return;
   if (locked()) { lockedNote(); return; }
@@ -2750,6 +2793,13 @@ function timelineMenu(e) {
       ["Cut on the exact picture change near here", "scissors", () => cutExact(t), { off: lk, why }],
       ["Find scene changes in this section", "search", () => findCutsIn(p), { off: lk, why }],
       [n > 1 && S.sel.has(p) ? "Finish the sentences in " + n + " sections" : "Finish the sentence here", "mic", () => finishSentences(n > 1 && S.sel.has(p) ? selList() : [p]), { off: lk || !S.info.has_audio, why: lk ? why : "This video has no sound." }],
+      ["Improve" + (n > 1 && S.sel.has(p) ? " " + n + " sections" : ""), "sparkles", null, { off: lk, why, sub: [
+        ["Make it make sense", "sparkles", () => improveSel("sense"), { title: "Whole sentences and answers, hits with their run-up, no dead shots, no flashes" }],
+        ["Finish the words", "mic", () => improveSel("words"), { off: !S.info.has_audio, why: "This video has no sound." }],
+        ["Smooth it", "scissors", () => improveSel("smooth"), { title: "Cuts on the shot changes, no flashes, no glitches" }],
+        ["Tighten", "cuta", () => improveSel("tighten"), { title: "Pauses and dead time out; every word stays" }],
+        ["Let it breathe", "cutb", () => improveSel("breathe"), { title: "Give reactions a moment more" }],
+        ["Fit to…", "clock", () => improveSel("fit"), { title: "Make it this many seconds, with whole pieces only" }]] }],
       S.mode === "final" && S.info.has_video ? ["Track something here…", "target", () => startTrack(p), { off: trackLocked("video") }] : null,
       S.mode === "final" && p.place && p.place.track ? ["Tracking off for this section", "x", () => stopTrack(S.sel.has(p) && S.sel.size > 1 ? selList() : [p])] : null,
       S.mode === "final" && p.place && p.place.notrack ? ["Track here again", "target", () => resumeTrack(S.sel.has(p) && S.sel.size > 1 ? selList() : [p]), { off: trackLocked("video") }] : null,

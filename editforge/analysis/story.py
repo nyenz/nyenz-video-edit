@@ -42,6 +42,10 @@ SLIVER = 0.5                # a bit of a shot shorter than this is a flash: it g
 GLITCH = 0.35               # a gap this short inside one shot is filled
 OPENING = 1.2               # seconds of a scene's opening shot given back
 SCENE_COLOURS = 0.27        # colours differ this much: another place (the same test as Separate scenes)
+CLOSE_UP = 0.22             # the biggest person covers this share of the picture: a close-up
+# Walter Murch's 'Rule of Six' (In the Blink of an Eye): emotion 51 %, story 23 %, rhythm 10 % (the rest is the eye and
+# space, which a cut list cannot see). A shot's importance follows it: what it makes you feel, what it tells, its pace.
+MURCH = (0.51, 0.23, 0.10)
 DARK = 0.05
 
 
@@ -118,6 +122,21 @@ class Shot:
     bright: float = 0.5
     dead: bool = False
     opening: bool = False   # the first shot of its scene
+    people: int = 0         # how many people are seen
+    close: float = 0.0      # how big the biggest one is (a share of the picture)
+    importance: float = 0.0
+
+
+@dataclass
+class Place:
+    """A scene (shots in one place), as shown in the review: what the app suggests and why."""
+    index: int
+    span: Span
+    importance: float
+    suggest: str            # "must", "keep" or "skip"
+    sure: bool
+    why: str
+    lines: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -129,10 +148,15 @@ class Reading:
     cuts: List[float] = field(default_factory=list)
     scenes: int = 0
     score: Any = None       # callable (a, b) -> how good that time is (0..~1.5)
+    lines: List[Any] = field(default_factory=list)      # words.Line (what is said, with times)
+    names: List[str] = field(default_factory=list)      # the story's people and things (Wikipedia's plot)
+    places: List[Place] = field(default_factory=list)
 
     def counts(self) -> Dict[str, int]:
         return {"shots": len(self.shots), "scenes": self.scenes, "sentences": sum(1 for u in self.units if u.kind == "sentence"),
-                "beats": sum(1 for u in self.units if u.kind == "beat"), "dead": sum(1 for s in self.shots if s.dead)}
+                "beats": sum(1 for u in self.units if u.kind == "beat"), "dead": sum(1 for s in self.shots if s.dead),
+                "exchanges": sum(1 for u in self.units if u.kind == "exchange"), "lines": len(self.lines),
+                "close": sum(1 for s in self.shots if s.close >= CLOSE_UP)}
 
     def shot_at(self, t: float) -> Optional[Shot]:
         for s in self.shots:
@@ -191,7 +215,8 @@ SILENT = -50.0              # dB: below this it is silence, whatever the clip is
 
 
 def read_clip(span: Span, cuts: Sequence[float], probs: Sequence[float], step: float, db_fine: Sequence[float],
-              hop_mean: Any, feats: Any, loud_floor: float, still: float = STILL, quiet: float = -200.0) -> Reading:
+              hop_mean: Any, feats: Any, loud_floor: float, still: float = STILL, quiet: float = -200.0,
+              lines: Optional[Sequence[Any]] = None, names: Sequence[str] = (), people: Any = None) -> Reading:
     """Shots, scenes, sentences, beats and dead shots of the clip ``span``.
     hop_mean(name, a, b) -> mean of 'talk' / 'loud' / 'motion' / 'score' / 'mraw' (picture change) / 'db' over a..b.
     A dead shot: nobody talks, no hit, and it is black, or both frozen (mraw < still) and quiet (db < quiet).
@@ -199,7 +224,7 @@ def read_clip(span: Span, cuts: Sequence[float], probs: Sequence[float], step: f
     a, b = span
     a, b = float(a), float(b)
     edges = [a] + sorted(float(c) for c in cuts if a + 0.05 < float(c) < b - 0.05) + [b]
-    r = Reading(span=span, cuts=edges[1:-1], score=lambda x, y: hop_mean("score", x, y))
+    r = Reading(span=span, cuts=edges[1:-1], score=lambda x, y: hop_mean("score", x, y), lines=list(lines or []), names=list(names))
     hists = []
     raw: Dict[Tuple[float, float], Tuple[float, float]] = {}
     for x, y in zip(edges, edges[1:]):
@@ -233,14 +258,35 @@ def read_clip(span: Span, cuts: Sequence[float], probs: Sequence[float], step: f
             ref = ref * 0.7 + h * 0.3
         sh.scene = scene
     r.scenes = scene + 1
-    for x, y in sentences(probs, step, a, b):
-        r.units.append(Unit("sentence", (x, y), 0.6 + 0.4 * min(1.0, hop_mean("loud", x, y)), core=_core((x, y))))
+    vad = sentences(probs, step, a, b)
+    if r.lines:                                        # the lines said: a sentence ends where its line ends
+        from .words import exchanges, weight
+        for ln in r.lines:
+            x, y = max(a, ln.start - SENT_PAD[0]), min(b, ln.end + SENT_PAD[1])
+            for vx, vy in vad:                         # subtitle times can be a little off: take in the speech it overlaps
+                if vx < y and vy > x and (vy - vx) < (y - x) + 2.0:
+                    x, y = min(x, vx), max(y, vy)
+            r.units.append(Unit("sentence", (round(x, 3), round(y, 3)), 0.5 + 0.5 * weight(ln, r.names), core=(ln.start, ln.end)))
+        for qa in exchanges(r.lines):
+            r.units.append(Unit("exchange", (round(max(a, qa[0] - SENT_PAD[0]), 3), round(min(b, qa[1] + SENT_PAD[1]), 3)), 0.9,
+                                core=qa))
+        heard = [u.span for u in r.units]
+        for x, y in vad:                               # talking that no line covers (subtitles skip some): still a sentence
+            if covered(heard, (x, y)) < 0.3 * (y - x):
+                r.units.append(Unit("sentence", (x, y), 0.55, core=_core((x, y))))
+    else:
+        for x, y in vad:
+            r.units.append(Unit("sentence", (x, y), 0.6 + 0.4 * min(1.0, hop_mean("loud", x, y)), core=_core((x, y))))
     for t in beats(db_fine, a, b, loud_floor):
         if any(u.kind == "sentence" and u.span[0] <= t <= u.span[1] for u in r.units):
             continue                                   # a shout inside a sentence: the sentence covers it
         sp = (round(max(a, t - BEAT_BEFORE), 3), round(min(b, t + BEAT_AFTER), 3))
         r.units.append(Unit("beat", sp, 0.5 + 0.3 * min(1.0, hop_mean("motion", sp[0], sp[1])), at=t,
                             core=(round(max(a, t - 0.3), 3), round(min(b, t + 0.25), 3))))
+    if people is not None:
+        from .people import per_shot
+        for sh, (n, big) in zip(r.shots, per_shot(people, [s.span for s in r.shots])):
+            sh.people, sh.close = n, big
     for sh in r.shots:
         talking = any(u.kind == "sentence" and covered([sh.span], u.span) > 0.2 for u in r.units)
         hit = any(u.kind == "beat" and sh.span[0] <= u.at <= sh.span[1] for u in r.units)
@@ -248,7 +294,69 @@ def read_clip(span: Span, cuts: Sequence[float], probs: Sequence[float], step: f
         is_quiet = db <= quiet + 1.0 or db < SILENT
         sh.dead = not talking and not hit and sh.talk < 0.1 and (sh.bright < DARK or (mraw < still and is_quiet))
     r.units.sort(key=lambda u: u.span)
+    rate(r)
     return r
+
+
+def rate(r: Reading) -> None:
+    """Every shot's importance (Murch: emotion, story, rhythm), then every place's suggestion for the review."""
+    e_w, s_w, r_w = MURCH
+    for sh in r.shots:
+        hits = sum(1 for u in r.units if u.kind == "beat" and sh.span[0] <= u.at <= sh.span[1])
+        close = 1.0 if sh.close >= CLOSE_UP else (0.5 if sh.people else 0.0)
+        emotion = 0.45 * min(1.0, sh.loud) + 0.30 * close + 0.25 * min(1.0, hits)
+        story = max([u.weight for u in r.units if u.kind in ("sentence", "exchange") and covered([sh.span], u.span) > 0.2] or
+                    [0.0])
+        rhythm = min(1.0, sh.motion)
+        sh.importance = 0.0 if sh.dead else round((e_w * emotion + s_w * story + r_w * rhythm) / sum(MURCH), 4)
+    r.places = []
+    for scene in range(r.scenes):
+        shots = [s for s in r.shots if s.scene == scene]
+        if not shots:
+            continue
+        span = (shots[0].span[0], shots[-1].span[1])
+        size = span[1] - span[0]
+        imp = sum(s.importance * (s.span[1] - s.span[0]) for s in shots) / max(1e-6, size)
+        inside = [u for u in r.units if covered([span], u.span) > 0.5 * (u.span[1] - u.span[0])]
+        lines = [l.text for l in r.lines if span[0] - 0.1 <= l.start < span[1]]
+        hits = sum(1 for u in inside if u.kind == "beat")
+        qa = sum(1 for u in inside if u.kind == "exchange")
+        named = [n for n in r.names if any(n.lower() in t.lower() for t in lines)]
+        dead = all(s.dead for s in shots)
+        close = sum(1 for s in shots if s.close >= CLOSE_UP)
+        why = []
+        if lines:
+            why.append(f"{len(lines)} line{'s' if len(lines) != 1 else ''}" + (f" (names {', '.join(named[:2])})" if named else ""))
+        elif any(u.kind == "sentence" for u in inside):
+            why.append("someone talks")
+        if qa:
+            why.append(f"{qa} question{'s' if qa != 1 else ''} answered")
+        if hits:
+            why.append(f"{hits} action hit{'s' if hits != 1 else ''}")
+        if close:
+            why.append("close-up" if close == 1 else f"{close} close-ups")
+        if dead:
+            why.append(f"nothing happens for {round(size, 1)} s")
+        r.places.append(Place(scene, span, round(imp, 4), "keep", True, ", ".join(why) or "quiet, something moves", lines[:3]))
+    if not r.places:
+        return
+    imps = sorted(p.importance for p in r.places)
+    lo, mid_lo, mid_hi, hi = (imps[int(q * (len(imps) - 1))] for q in (0.25, 0.35, 0.6, 0.75))
+    for p in r.places:
+        inside = [u for u in r.units if covered([p.span], u.span) > 0.5 * (u.span[1] - u.span[0])]
+        story = any(u.kind == "exchange" or (u.kind == "sentence" and u.weight >= 0.8) for u in inside)
+        hits = sum(1 for u in inside if u.kind == "beat")
+        size = p.span[1] - p.span[0]
+        touches = any(covered([p.span], u.core or u.span) > 0.05 for u in r.units)    # something said or hit in it
+        first = p.span[0] <= r.span[0] + 1e-3                                         # the clip's opening: shows the place
+        if all(s.dead for s in r.shots if s.scene == p.index) and not touches:
+            p.suggest, p.sure = "skip", True
+        elif (story or hits >= 2) and p.importance >= mid_hi:
+            p.suggest, p.sure = "must", p.importance >= hi
+        elif p.importance < lo and not touches and not first:
+            p.suggest, p.sure = "skip", False          # quiet: maybe a build-up; ask (when deciding alone, it stays)
+        else:
+            p.suggest, p.sure = "keep", not (mid_lo <= p.importance <= mid_hi and size >= 2.0)
 
 
 # ------------------------------------------------------------------------------------------------ the edit
@@ -318,21 +426,68 @@ def _blocks(k: List[Span], r: Reading, units: Sequence[Unit]) -> List[Tuple[floa
     return out
 
 
-def plan(r: Reading, kept: Sequence[Span], removed: Sequence[Span], lmin: float, lmax: float) -> Tuple[List[Span], Dict[str, Any]]:
-    """The kept time of one version after the pattern (``kept``; ``removed`` = the seconds the pattern took out of it)
-    made into an edit that makes sense. Returns (kept spans, notes)."""
-    notes: Dict[str, Any] = {"finished": 0, "beats": 0, "dead": 0, "openings": 0, "snapped": 0, "flashes": 0,
-                             "fit_out": 0, "fit_in": 0, "cut_sentences": 0, "short": False}
+KIND_NOTE = {"sentence": "finished", "beat": "beats", "exchange": "exchanges"}
+HOOK = 3.0                  # the first seconds decide whether a viewer stays (most who leave, leave here)
+TRIM_MAX = 6.0              # the most a weak start or a weak end loses
+
+
+def widen_banned(r: Reading, banned: Sequence[Span]) -> List[Span]:
+    """A skipped scene takes with it whatever is said or hit across its edge (never half a sentence)."""
+    out = norm(banned)
+    for _ in range(3):
+        grown = out
+        for u in r.units:
+            if inter([u.span], out) and covered(out, u.span) < (u.span[1] - u.span[0]) - 1e-3:
+                grown = add(grown, [u.span])
+        if grown == out:
+            break
+        out = grown
+    return out
+
+
+def sense_one(r: Reading, kept: Sequence[Span], protect: Sequence[Span] = (), banned: Sequence[Span] = ()) -> Tuple[List[Span], Dict[str, int]]:
+    """The first 'make it make sense', right after Odd / Even: what the 2-second split broke is mended (a sentence, a
+    question and its answer, a hit), your must-keep parts are in, your skipped scenes are out."""
+    notes = {"finished": 0, "beats": 0, "exchanges": 0, "kept": 0, "skipped": 0}
+    banned = widen_banned(r, banned)
     k = norm(kept)
-    units = list(r.units)
+    for u in sorted(r.units, key=lambda u: u.kind != "exchange"):
+        have = covered(k, u.span)
+        size = u.span[1] - u.span[0]
+        if 0 < have < size - 0.02 and have >= min(0.25, 0.3 * size) and not inter([u.span], banned):
+            k = add(k, [u.span])
+            notes[KIND_NOTE[u.kind]] += 1
+    if protect:
+        before = total(k)
+        k = add(k, protect)
+        notes["kept"] = int(total(k) - before > 0.05)
+    if banned:
+        before = total(k)
+        k = sub(k, banned)
+        notes["skipped"] = int(before - total(k) > 0.05)
+    return k, notes
+
+
+def plan(r: Reading, kept: Sequence[Span], removed: Sequence[Span], lmin: float, lmax: float,
+         protect: Sequence[Span] = (), banned: Sequence[Span] = (), story: bool = True) -> Tuple[List[Span], Dict[str, Any]]:
+    """The kept time of one version after the pattern (``kept``; ``removed`` = the seconds the pattern took out of it)
+    made into an edit that makes sense. ``protect``: your must-keep parts (never removed); ``banned``: your skipped
+    scenes (never put back). ``story``: also the story pass (a strong start, a strong end). Returns (kept spans, notes)."""
+    notes: Dict[str, Any] = {"finished": 0, "beats": 0, "exchanges": 0, "dead": 0, "openings": 0, "snapped": 0, "flashes": 0,
+                             "fit_out": 0, "fit_in": 0, "cut_sentences": 0, "short": False, "hook": 0, "ending": 0}
+    banned = widen_banned(r, banned)
+    k = sub(norm(kept), banned)
+    removed = sub(removed, banned)
+    units = [u for u in r.units if not inter([u.span], banned)]
     # 1. whole sentences and beats
-    for u in units:
+    for u in sorted(units, key=lambda u: u.kind != "exchange"):
         have = covered(k, u.span)
         size = u.span[1] - u.span[0]
         if 0 < have < size - 0.02 and have >= min(0.25, 0.3 * size):
             k = add(k, [u.span])
-            notes["finished" if u.kind == "sentence" else "beats"] += 1
-    unit_spans = [u.span for u in units]
+            notes[KIND_NOTE[u.kind]] += 1
+    k = add(k, protect)
+    unit_spans = [u.span for u in units] + list(protect)
     # 2. dead shots go (what is in a sentence or beat stays)
     for sh in r.shots:
         if sh.dead and covered(k, sh.span) > 0:
@@ -345,7 +500,7 @@ def plan(r: Reading, kept: Sequence[Span], removed: Sequence[Span], lmin: float,
             continue
         first = shots[0]
         used = sum(covered(k, s.span) for s in shots)
-        if used >= 2.0 and covered(k, first.span) < 0.3:
+        if used >= 2.0 and covered(k, first.span) < 0.3 and not inter([first.span], banned):
             a = first.span[0]
             k = add(k, [(a, min(first.span[1], a + OPENING))])
             notes["openings"] += 1
@@ -362,14 +517,40 @@ def plan(r: Reading, kept: Sequence[Span], removed: Sequence[Span], lmin: float,
             filled.append((b, c))
     k = add(k, filled)
     k = [s for s in k if s[1] - s[0] >= SLIVER or any(covered([s], u) > 0.02 for u in unit_spans)]
-    # 6. fit the length, with whole pieces only
+    # 6. the story: a strong start (the hook) and a strong end; weak blocks at either end go (never a protected part)
+    start_at, end_at = (k[0][0] if k else 0.0), (k[-1][1] if k else 0.0)
+    if story and k:
+        blocks = sorted(_blocks(k, r, units), key=lambda x: x[1][0])
+        weights = sorted(w for w, _, _ in blocks)
+        weak = 0.6 * weights[len(weights) // 2] if weights else 0.0   # clearly weaker than the middle of the others
+        lost = 0.0
+        for w, span, kind in blocks:                    # the start
+            if lost + (span[1] - span[0]) > TRIM_MAX or total(k) - (span[1] - span[0]) < lmin:
+                break
+            if kind != "shot" or w >= weak or inter([span], protect):
+                break
+            k = sub(k, [span])
+            lost += span[1] - span[0]
+            notes["hook"] += 1
+        lost = 0.0
+        for w, span, kind in reversed(blocks):           # the end
+            if lost + (span[1] - span[0]) > TRIM_MAX or total(k) - (span[1] - span[0]) < lmin:
+                break
+            if kind != "shot" or w >= weak or inter([span], protect) or not inter(k, [span]):
+                break
+            k = sub(k, [span])
+            lost += span[1] - span[0]
+            notes["ending"] += 1
+        if k:
+            start_at, end_at = k[0][0], k[-1][1]
+    # 7. fit the length, with whole pieces only (never a protected part)
     length = total(k)
     if length > lmax:
-        blocks = sorted(_blocks(k, r, units), key=lambda x: (x[2] == "sentence", x[0]))
+        blocks = sorted(_blocks(k, r, units), key=lambda x: (x[2] != "shot", x[2] == "exchange", x[2] == "sentence", x[0]))
         for w, span, kind in blocks:
             if length <= lmax:
                 break
-            if total(k) - (span[1] - span[0]) < min(lmin, 1.0):
+            if total(k) - (span[1] - span[0]) < min(lmin, 1.0) or inter([span], protect):
                 continue
             k = sub(k, [span])
             length = total(k)
@@ -387,8 +568,10 @@ def plan(r: Reading, kept: Sequence[Span], removed: Sequence[Span], lmin: float,
         for w, span in sorted(cands, key=lambda x: -x[0]):
             if length >= lmin:
                 break
-            if covered(k, span) > 0.5 * (span[1] - span[0]):
+            if covered(k, span) > 0.5 * (span[1] - span[0]) or inter([span], banned):
                 continue
+            if story and (span[1] <= start_at - 0.01 or span[0] >= end_at + 0.01):
+                continue                                 # never before the strong start or after the strong end
             new = add(k, [span])
             if total(new) > lmax:
                 continue
@@ -402,14 +585,47 @@ def plan(r: Reading, kept: Sequence[Span], removed: Sequence[Span], lmin: float,
         if 0.02 < have < size - 0.02:
             if total(add(k, [u.span])) <= lmax + 0.5:
                 k = add(k, [u.span])
-            else:
+            elif not inter([u.span], protect):
                 k = sub(k, [u.span])
-            notes["finished" if u.kind == "sentence" else "beats"] += 1
+            notes[KIND_NOTE[u.kind]] += 1
     k, more = _slivers(norm(k), r, cores)
     notes["flashes"] += more
     k = [s for s in norm(k) if s[1] - s[0] >= 0.25]
     notes.update(check(r, k, lmin, lmax))
     return k, notes
+
+
+def viewer(r: Reading, k: Sequence[Span], lmin: float, lmax: float, best: Tuple[float, float] = (90.0, 110.0)) -> List[str]:
+    """What a viewer would trip over, in plain words (empty: nothing)."""
+    out = []
+    c = check(r, k, lmin, lmax)
+    if c["cut_sentences"]:
+        out.append(f"{c['cut_sentences']} sentence(s) cut")
+    if c["flash_cuts"]:
+        out.append(f"{c['flash_cuts']} flash(es)")
+    for u in r.units:
+        if u.kind == "exchange" and 0.05 < covered(k, u.span) < (u.span[1] - u.span[0]) - 0.05:
+            out.append("a question without its answer")
+            break
+    for u in r.units:
+        if u.kind == "beat" and covered(k, (u.at - 0.2, u.at + 0.2)) > 0.3 and covered(k, (u.at, u.at + BEAT_AFTER)) < BEAT_AFTER * 0.5:
+            out.append("a hit without its reaction")
+            break
+    kept = norm(k)
+    if kept and r.shots:
+        first = (kept[0][0], min(kept[0][0] + HOOK, kept[0][1]))
+        avg = sum(s.importance for s in r.shots) / len(r.shots)
+        if r.score(*first) < 0.6 * r.score(r.span[0], r.span[1]) and not any(covered([first], u.span) > 0.3 for u in r.units):
+            out.append("a slow start (first 3 s)")
+        last = (max(kept[-1][1] - HOOK, kept[-1][0]), kept[-1][1])
+        if any(u.kind in ("sentence", "exchange") and u.span[0] < last[1] - 0.05 < u.span[1] - 0.05 for u in r.units):
+            out.append("ends in the middle of a line")
+        del avg
+    if c["length"] < lmin - 0.5:
+        out.append(f"short ({int(c['length'])} s): not enough good parts")
+    elif not (best[0] - 0.5 <= c["length"] <= best[1] + 0.5) and lmin <= best[0] and lmax >= best[1]:
+        out.append(f"{int(c['length'])} s: outside the best length {int(best[0] // 60)}:{int(best[0] % 60):02d}–{int(best[1] // 60)}:{int(best[1] % 60):02d}")
+    return out
 
 
 def check(r: Reading, k: Sequence[Span], lmin: float, lmax: float) -> Dict[str, Any]:
@@ -447,3 +663,67 @@ def to_pieces(k: Sequence[Span], removed: Sequence[Span], cuts: Sequence[float])
                     out.append({"start": round(x, 4), "end": round(y, 4), "off": is_off})
     out.sort(key=lambda p: p["start"])
     return out
+
+
+# ------------------------------------------------------------------------------------------------ Improve (Edit page)
+IMPROVE = ("sense", "words", "smooth", "tighten", "breathe", "fit")
+BREATHE = 0.5               # seconds a reaction is given (within its shot)
+PAUSE = 0.4                 # a silent gap longer than this inside kept time is a pause (Tighten takes it out)
+
+
+def improve(r: Reading, kept: Sequence[Span], removed: Sequence[Span], how: str, window: Span,
+            seconds: Optional[float] = None) -> Tuple[List[Span], List[Span], str]:
+    """One of the Improve options on selected sections. Returns (kept, removed, what was done, in plain words).
+    Nothing goes outside ``window`` (between the sections you did not select)."""
+    k = inter(norm(kept), [window])
+    rem = inter(norm(removed), [window])
+    unit_spans = [u.span for u in r.units]
+    cores = [u.core or u.span for u in r.units]
+    msg = ""
+    if how == "sense":
+        k2, n = plan(r, k, rem, 0.0, 1e9, story=False)
+        msg = (f"{n['finished']} sentences and {n['exchanges']} answers finished, {n['beats']} hits given their run-up, "
+               f"{n['dead']} dead shots and {n['flashes']} flashes out, {n['openings']} scene openings back.")
+        k = k2
+    elif how == "words":
+        k, n = sense_one(r, k)
+        msg = f"{n['finished']} sentences and {n['exchanges']} questions and answers finished."
+    elif how == "smooth":
+        before = len(norm(k))
+        k = _snap_edges(norm(k), r.cuts, unit_spans)
+        k, flashes = _slivers(k, r, cores)
+        filled = [(b, c) for (_, b), (c, _) in zip(k, k[1:]) if c - b < GLITCH and r.shot_at(b - 1e-3) is r.shot_at(c + 1e-3)]
+        k = add(k, filled)
+        msg = f"Cuts put on the shot changes, {flashes} flashes and {len(filled)} glitches out ({before} pieces before, {len(norm(k))} now)."
+    elif how == "tighten":
+        before = total(k)
+        for sh in r.shots:
+            if sh.dead:
+                k = sub(k, sub([sh.span], unit_spans))
+        talk = [u.span for u in r.units]
+        gaps = []
+        for a, b in sub(k, talk):                          # time with nothing said or hit
+            sh = r.shot_at((a + b) / 2)
+            quiet = r.score(a, b) < 0.35
+            if b - a > PAUSE and quiet and not (sh and sh.close >= CLOSE_UP):
+                gaps.append((a + 0.1, b - 0.1))             # a breath stays at each side
+        k = sub(k, gaps)
+        k = [s for s in k if s[1] - s[0] >= 0.25]
+        msg = f"{round(before - total(k), 1)} s of pauses and dead time taken out; every word stays."
+    elif how == "breathe":
+        before = total(k)
+        out = []
+        spans = norm(k)
+        for i, (a, b) in enumerate(spans):
+            sh = r.shot_at(b - 1e-3)
+            nxt = spans[i + 1][0] if i + 1 < len(spans) else window[1]
+            to = min(b + BREATHE, sh.span[1] if sh else b + BREATHE, nxt, window[1])
+            out.append((a, max(b, to)))
+        k = norm(out)
+        msg = f"{round(total(k) - before, 1)} s of reactions given back."
+    elif how == "fit" and seconds:
+        k, n = plan(r, k, rem, max(0.5, seconds - 0.5), seconds, story=False)
+        msg = f"Fitted to {round(total(k), 1)} s with whole pieces (no sentence cut)."
+    k = inter(norm(k), [window])
+    rem = sub(add(rem, sub(kept, k)), k)                   # what was taken out stays, switched off, to put back by hand
+    return k, inter(rem, [window]), msg

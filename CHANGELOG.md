@@ -1,5 +1,48 @@
 # Changelog
 
+## 1.45.0 — Find a clip in its movie by its sound, Compare with my edit, Improve on selected sections
+(1.44.0, below, comes in this update too.)
+* **Where a clip is in its movie, by its sound:** the landmark fingerprint (the way Shazam finds a song, A. Wang 2003),
+  written into the app. A clip from your computer that is cut from a movie you have in Clips is found in it, so that
+  movie's subtitles are used for the clip. Each movie is fingerprinted once (kept for next time).
+* **Compare with my edit** (on a finished automation): choose your own edit of the same clip or movie. Its sound shows
+  which parts you kept; each version shows how alike it is (%), how many of your cuts it matched, and what you kept that
+  it left out (and the other way round), with Open. This is how each new version of Automation can be measured
+  against your own edits.
+* **Improve** (Edit page, right-click on selected sections): **Make it make sense** (whole sentences and answers, hits
+  with their run-up, no dead shots, no flashes), **Finish the words**, **Smooth it** (cuts on the shot changes, no
+  flashes or glitches), **Tighten** (pauses and dead time out, every word stays), **Let it breathe** (reactions get a
+  moment more), **Fit to…** (a number of seconds, with whole pieces only). Only the part around the selection is looked
+  at; what is taken out stays as switched-off sections; Ctrl+Z undoes it.
+
+## 1.44.0 — Automation reads what is said, sees who is on screen, asks you when unsure, and makes sense three times
+Built on research: Walter Murch's Rule of Six (emotion 51 %, story 23 %, rhythm 10 %), highlight-detection studies
+(loudness helps but is not enough; faces and sudden sound after quiet matter) and Shorts retention (most viewers who
+leave do so in the first 3 seconds; the end should pay off the start).
+* **Read what is said:** the lines of dialogue, from the subtitles inside the movie (most Blu-ray / WEB copies have
+  them), or a subtitle file next to the movie (same name, .srt / .en.srt), or speech to text (the captions model on
+  your computer). A clip made in the app uses its movie's subtitles, moved onto the clip. A sentence now ends where its
+  line ends; a question and its answer are kept together (both or neither).
+* **The story's names:** the Wikipedia plot of a recognised movie gives its people and things; lines that name them
+  count more.
+* **Find the people:** who is on screen, and close-ups (the person finder already in the app, once a second).
+* **Scene importance** follows Murch: emotion (loudness, close-ups, hits), story (what is said, questions answered,
+  story names), rhythm (motion). Each scene gets a suggestion with its reason: Must keep, Keep or Skip.
+* **Your choices:** New automation has **Ask me about scenes: When not sure / Always / Never**. When asked, the run waits
+  ("Needs you") and shows each scene with a picture, why, what is said, and Must keep / Keep / Skip; **Go on with these**
+  or **Decide for me**. Must keep: always in (even past the length). Skip: never in, with any sentence crossing into it.
+  Deciding alone, the app only skips what it is sure of (nothing happens at all); a quiet build-up stays.
+* **Length plan:** before cutting, it says how much is worth keeping and what Odd / Even and every 4th second will leave.
+* **Make sense, three times:** 1. right after Odd / Even (mends what the 2 s split broke: sentences, questions and
+  answers, hits; adds your must-keeps, removes your skips); 2. after every 4th second (flow: dead shots, scene openings,
+  flashes, shot changes); 3. the story: a weak start is cut so the first 3 seconds are strong, a weak end is cut, and the
+  length is fitted.
+* **Viewer check:** each version is checked for a line cut, a flash, a question without its answer, a hit without its
+  reaction, a slow start, ending in the middle of a line, and the length; problems show on the version's button.
+* **Lengths:** 1:00–1:20, 1:20–1:40, **1:30–1:50 (best, the default)**, 1:40–2:00, 2:00–2:20 (2:20 at most).
+* **Recognising the movie is stricter:** the film's title must match the name looked for (a clip called "rid" is no
+  longer taken for the film "Muen and Rid").
+
 ## 1.43.0 — Automation edits like an editor: it understands the scenes, makes the edit make sense, checks the flow
 * **New stages** (in this order): Listen → **Recognise the movie** → Find the scenes → **Understand the scenes** →
   Odd / Even, every 4th second → **Make it make sense** → **Check the flow**.

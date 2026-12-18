@@ -199,3 +199,12 @@ def test_a_light_copy_that_crashes_shows_as_failed(tmp_path, monkeypatch):
             break
         time.sleep(0.05)
     assert pm.status(str(v))["state"] == "failed" and "broken" in pm.status(str(v))["error"]
+
+
+def test_a_film_is_only_recognised_when_its_title_matches():
+    from editforge.analysis import movietype as M
+    pages = [{"index": 0, "title": "Muen and Rid", "extract": "Muen and Rid is a 1994 Thai drama film."}]
+    assert M.pick_page(pages, "rid", None) is None                      # a word of the title is not the title
+    lotr = [{"index": 0, "title": "The Lord of the Rings: The Return of the King", "extract": "The Lord of the Rings: The Return of the King is a 2003 epic fantasy adventure film."}]
+    assert M.pick_page(lotr, "The Lord of the Rings The Return of the The Lord of the Rings The R", None)["index"] == 0
+    assert M.pick_page([{"index": 0, "title": "Riddick (film)", "extract": "Riddick is a 2013 science fiction action film."}], "Riddick", 2013)
