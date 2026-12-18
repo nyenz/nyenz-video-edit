@@ -624,11 +624,12 @@ async function storagePanel() {
 })();
 
 // ------------------------------------------------------------------ Automation: shorts out of a movie, Clips and Edit done by the app
-const AUTO_RANGES = [["45-60", "0:45 – 1:00"], ["60-90", "1:00 – 1:30"], ["90-120", "1:30 – 2:00"], ["120-180", "2:00 – 3:00"]];
+const AUTO_RANGES = [["60-80", "1:00–1:20"], ["80-100", "1:20–1:40"], ["90-110", "1:30–1:50"], ["100-120", "1:40–2:00"], ["120-140", "2:00–2:20"]];
 function autoSaved() {
-  const o = { shorts: "3", range: "90-120", versions: "both" };
+  const o = { shorts: "3", range: "90-110", versions: "both", ask: "unsure" };
   try { Object.assign(o, JSON.parse(localStorage.getItem("ef.auto") || "{}")); } catch (e) { /* off */ }
-  if (!AUTO_RANGES.some((r) => r[0] === o.range)) o.range = "90-120";
+  if (!AUTO_RANGES.some((r) => r[0] === o.range)) o.range = "90-110";
+  if (!["unsure", "always", "never"].includes(o.ask)) o.ask = "unsure";
   return o;
 }
 /** First question: from a movie, or from your own clips. */
@@ -652,8 +653,9 @@ async function autoSettings(mode, line) {
     el("p", { class: "hint", text: line }),
     el("div", { class: "field" }, el("span", { text: "Movie name" }), name),
     mode === "movie" ? el("div", { class: "field" }, el("span", { text: "How many shorts" }), segmented(["1", "2", "3", "4", "5", "6", "8", "10"].map((v) => [v, v]), o.shorts, (v) => { o.shorts = v; })) : null,
-    el("div", { class: "field" }, el("span", { text: "Length of each" }), segmented(AUTO_RANGES, o.range, (v) => { o.range = v; })),
+    el("div", { class: "field" }, el("span", { text: "Length of each (1:30–1:50 is the best for Shorts)" }), segmented(AUTO_RANGES, o.range, (v) => { o.range = v; })),
     el("div", { class: "field" }, el("span", { text: "Versions" }), segmented([["both", "Odd and Even"], ["odd", "Odd only"]], o.versions, (v) => { o.versions = v; })),
+    el("div", { class: "field" }, el("span", { text: "Ask me about scenes" }), segmented([["unsure", "When not sure"], ["always", "Always"], ["never", "Never"]], o.ask, (v) => { o.ask = v; })),
     el("p", { class: "note", text: (mode === "movie" ? "It finds the movie's type and its best parts (talking, loud moments, action), makes the clips, " : "For each clip it makes ")
       + "the Odd / Even versions, removes every 4th second, fixes what the cuts broke and separates the scenes. Each short ends anywhere inside the length you chose. Nothing is rendered: you check each one, then send it to Final." }),
   ].filter(Boolean);
@@ -661,7 +663,7 @@ async function autoSettings(mode, line) {
   if (!go) return null;
   try { localStorage.setItem("ef.auto", JSON.stringify(o)); } catch (e) { /* off */ }
   const [lmin, lmax] = o.range.split("-").map(Number);
-  return { name: name.value.trim(), settings: { shorts: +o.shorts, lmin, lmax, versions: o.versions } };
+  return { name: name.value.trim(), settings: { shorts: +o.shorts, lmin, lmax, versions: o.versions, ask: o.ask } };
 }
 async function newAuto(d) {
   const b = await autoSettings("movie", d.name);
@@ -728,7 +730,7 @@ async function autoDo(r, act) {
   catch (e) { toast(errText(e), true); }
 }
 function autoState(r) {
-  return { running: ["Working", ""], waiting: ["Waiting for another one", ""], done: ["Ready to check", " good"], failed: ["Failed", " bad"], stopped: ["Stopped", " bad"] }[r.state] || [r.state, ""];
+  return { review: ["Needs you", " warn"], running: ["Working", ""], waiting: ["Waiting for another one", ""], done: ["Ready to check", " good"], failed: ["Failed", " bad"], stopped: ["Stopped", " bad"] }[r.state] || [r.state, ""];
 }
 const mss = (t) => { t = Math.max(0, Math.round(t || 0)); return Math.floor(t / 60) + ":" + String(t % 60).padStart(2, "0"); };
 function autoBar(f) {
@@ -761,6 +763,48 @@ async function autoName(r) {
     await loadAll();
   } catch (e) { toast(errText(e), true); }
 }
+/** The scenes the app wants your word on: each with a picture, why, and Must keep / Keep / Skip. */
+const REVIEW = {};                                         // run id -> your picks so far (kept while the page redraws)
+function autoReview(r) {
+  const rows = r.review.rows || [];
+  const picks = REVIEW[r.id] || (REVIEW[r.id] = Object.fromEntries(rows.map((x) => [x.id, x.suggest])));
+  let all = r.settings.ask === "always" || !rows.some((x) => !x.sure);
+  const list = el("div", { class: "auto-rev-list" });
+  const many = new Set(rows.map((x) => x.short)).size > 1;
+  const paint = () => {
+    list.replaceChildren();
+    for (const x of rows.filter((x) => all || !x.sure)) {
+      const mid = (x.start + x.end) / 2;
+      list.append(el("div", { class: "auto-rev" + (x.sure ? "" : " unsure") },
+        el("img", { class: "thumb", alt: "", loading: "lazy", src: thumbUrl(x.file, mid) }),
+        el("div", { class: "t" },
+          el("b", { class: "num", text: (many ? "Short " + x.short + " · " : "") + mss(x.start) + "–" + mss(x.end) + (x.sure ? "" : " · not sure") }),
+          el("small", { text: x.why }),
+          x.lines && x.lines.length ? el("small", { class: "q", text: "“" + x.lines.join(" ") + "”" }) : null),
+        segmented([["must", "Must keep"], ["keep", "Keep"], ["skip", "Skip"]], picks[x.id], (v) => { picks[x.id] = v; })));
+    }
+  };
+  paint();
+  const unsure = rows.filter((x) => !x.sure).length;
+  const toggle = btn(all ? "Show only the unsure" : "Show all " + rows.length, { cls: "sm ghost", onclick: () => {
+    all = !all; toggle.lastChild.textContent = all ? "Show only the unsure" : "Show all " + rows.length; paint();
+  } });
+  const send = async (decide) => {
+    H.reviewing = false;
+    try { await api("/api/auto/" + r.id + "/choose", { method: "POST", json: decide ? { decide: true } : { choices: picks } }); delete REVIEW[r.id]; toast(decide ? "The app decides. Going on." : "Thanks: going on with your choices."); await loadAll(); }
+    catch (e) { toast(errText(e), true); }
+  };
+  H.reviewing = true;
+  return el("div", { class: "auto-review" },
+    el("div", { class: "auto-rev-head" },
+      el("div", { class: "t" }, el("b", { text: unsure ? unsure + " scene" + (unsure === 1 ? "" : "s") + " the app is not sure of" : "Your choices" }),
+        el("small", { text: (r.review.plan || "") + " Must keep: always in. Skip: never in." })),
+      rows.some((x) => x.sure) && unsure ? toggle : null),
+    list,
+    el("div", { class: "row end" },
+      btn("Decide for me", { cls: "ghost", onclick: () => send(true) }),
+      btn("Go on with these", { icon: "check", cls: "primary", onclick: () => send(false) })));
+}
 function autoLine(r) {
   const st = r.settings, range = mss(st.lmin) + "–" + mss(st.lmax);
   const kind = r.kind && r.kind.type ? " · " + r.kind.type[0].toUpperCase() + r.kind.type.slice(1) : "";
@@ -773,7 +817,7 @@ function etaText(s) {
   return m < 60 ? "about " + m + " min left" : "about " + Math.floor(m / 60) + " h " + (m % 60) + " min left";
 }
 function autoCard(r) {
-  const [label, cls] = autoState(r), busy = r.state === "running" || r.state === "waiting";
+  const [label, cls] = autoState(r), busy = r.state === "running" || r.state === "waiting" || r.state === "review";
   const steps = el("ol", { class: "auto-steps" });
   for (const s of r.steps) {
     const ic = s.state === "done" ? "check" : s.state === "failed" ? "warn" : s.state === "running" && busy ? "clock" : null;
@@ -797,7 +841,8 @@ function autoCard(r) {
     if (s.clip_ok) row.append(btn("Clip", { icon: "scissors", cls: "sm ghost", title: "The whole part of the movie (make other versions from it by hand)", onclick: () => { location.href = "/edit?p=" + s.clip; } }));
     for (const v of s.versions) {
       const n = (s.notes || {})[v.version] || {};
-      const tip = n.flashes !== undefined
+      const tip = n.issues && n.issues.length ? "Check: " + n.issues.join("; ") + "."
+        : n.flashes !== undefined
         ? "Finished " + (n.finished || 0) + " sentences, " + (n.beats || 0) + " action hits given their before and after, " + (n.dead || 0) + " dead shots removed, "
           + (n.openings || 0) + " scene openings given back, " + (n.flashes || 0) + " flashes removed." + (n.cut_sentences ? " " + n.cut_sentences + " sentence(s) still cut." : "")
         : "Put back " + (n.back || 0) + " cut seconds, dropped " + ((n.dropped || 0) + (n.fit_out || 0)) + " dull ones, finished " + (n.finished || 0) + " sentences, " + (n.scenes || 0) + " scenes.";
@@ -810,6 +855,7 @@ function autoCard(r) {
       el("div", { class: "t" }, el("b", { class: "ellip", text: r.name }), el("small", { class: "ellip", text: autoLine(r) })),
       el("span", { class: "pill" + cls, text: label }), acts),
     r.error ? el("p", { class: "auto-err", text: r.error }) : null,
+    r.state === "review" && r.review ? autoReview(r) : null,
     autoMovie(r),
     busy ? el("div", { class: "auto-total" },
       el("span", { class: "auto-pct num", text: r.state === "waiting" ? "Waiting" : Math.floor((r.overall || 0) * 100) + " %" }),
@@ -839,7 +885,7 @@ function renderAuto() {
   }
   for (const r of list) grid.append(autoCard(r));
   clearTimeout(H.autoTimer);
-  if (H.runs.some((r) => r.state === "running" || r.state === "waiting")) {
+  if (H.runs.some((r) => r.state === "running" || r.state === "waiting" || (r.state === "review" && !H.reviewing))) {
     H.autoTimer = setTimeout(async () => {
       if (H.phase !== "auto") return;
       try { H.runs = (await api("/api/auto")).runs; } catch (e) { /* tried again next time */ }

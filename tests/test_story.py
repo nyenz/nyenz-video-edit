@@ -99,3 +99,46 @@ def test_too_short_is_filled_with_good_removed_seconds_not_dead_ones():
 def test_sections_for_the_edit_page_keep_the_removed_seconds_as_off():
     pieces = S.to_pieces([(0, 3), (4, 8)], [(3, 4), (7, 8)], [6.0])
     assert [(p["start"], p["end"], p["off"]) for p in pieces] == [(0, 3, False), (3, 4, True), (4, 6, False), (6, 8, False)]
+
+
+def lined(length, cuts, lines, still=()):
+    """A clip with these lines said (Line objects); the speech finder hears them too."""
+    from editforge.analysis import words as W
+    r0 = clip(length, cuts=cuts, talking=[(l.start, l.end) for l in lines], still=still)
+    return S.read_clip((0.0, length), list(cuts), probs_with([(l.start, l.end) for l in lines], length), STEP,
+                       [-40.0] * int(length / S.FINE + 2), lambda n, a, b: 0.5 if n != "mraw" else 12.0, None, -15.0,
+                       lines=lines, names=["Riddick"]), r0
+
+
+def test_a_question_and_its_answer_are_kept_together():
+    from editforge.analysis import words as W
+    r, _ = lined(30, [], [W.Line(2, 3.5, "Where is Riddick?"), W.Line(4, 5, "Gone.")])
+    assert any(u.kind == "exchange" for u in r.units)
+    k, notes = S.plan(r, [(0, 3)], [], 1, 60)                              # the cuts kept only the question
+    assert S.covered(k, (4, 5)) > 0.9 and notes["exchanges"] >= 1
+    assert "a question without its answer" not in S.viewer(r, k, 1, 60)
+
+
+def test_your_must_keep_stays_and_your_skip_takes_whole_sentences():
+    from editforge.analysis import words as W
+    r, _ = lined(40, [10, 20, 30], [W.Line(9, 11.5, "This crosses the cut.")])
+    k, notes = S.plan(r, [(0, 40)], [], 5, 12, protect=[(30, 40)], banned=[(0, 10)])
+    assert S.covered(k, (30, 40)) == 10                                      # must keep: in, even past the length
+    assert S.covered(k, (0, 10)) == 0 and S.covered(k, (9, 11.5)) == 0       # the skipped scene and the whole sentence across it
+
+
+def test_the_app_asks_only_when_unsure_and_suggests_must_keep_for_the_story():
+    from editforge.analysis import words as W
+    r, _ = lined(40, [10, 20, 30], [W.Line(12, 13, "Where is Riddick?"), W.Line(13.5, 15, "Dead.")], still=[(30, 40)])
+    sug = {p.index: (p.suggest, p.sure) for p in r.places}
+    assert any(s == "must" for s, _ in sug.values())                         # the question and answer
+    assert r.places and all(isinstance(p.why, str) and p.why for p in r.places)
+
+
+def test_a_weak_start_is_cut_for_a_strong_hook():
+    r = clip(40, cuts=[4, 8], talking=[(9, 20)])
+    for sh in r.shots[:2]:                                                   # two dull shots first
+        sh.importance = 0.0
+    r.score = lambda a, b: 0.1 if b <= 8.01 else 0.8
+    k, notes = S.plan(r, [(0, 30)], [], 10, 40)
+    assert notes["hook"] >= 1 and k[0][0] >= 4.0

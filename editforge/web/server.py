@@ -1082,7 +1082,12 @@ class AppState:
         for r in self.auto.all():                          # Automation runs
             if r.get("trashed"):
                 continue
-            if r.get("state") in ("running", "waiting"):
+            if r.get("state") == "review":
+                items.append({"kind": "auto", "title": str(r.get("name") or "Automation"), "state": "running",
+                              "what": "Automation · waiting for your choices", "progress": self.auto.progress(r)[0],
+                              "since": float(r.get("started") or r.get("created") or 0), "link": "/?phase=auto",
+                              "stop": "/api/auto/" + r["id"] + "/stop", "stop_tip": "Stop this automation."})
+            elif r.get("state") in ("running", "waiting"):
                 f, _eta = self.auto.progress(r)
                 cur = next((s_ for s_ in r.get("steps") or [] if s_.get("state") == "running"), None)
                 items.append({"kind": "auto", "title": str(r.get("name") or "Automation"), "state": "running" if r["state"] == "running" else "queued",
@@ -2434,6 +2439,11 @@ class Handler(BaseHTTPRequestHandler):
                         except OSError:
                             continue
                 self._json({"stopped": bool(done)})
+            elif re.fullmatch(r"/api/auto/[0-9a-f]{12}/choose", path):
+                data = self._read_json()
+                if data is None:
+                    return
+                self._json({"run": self.state.auto.choose(path.split("/")[3], data.get("choices"), bool(data.get("decide")))})
             elif re.fullmatch(r"/api/auto/[0-9a-f]{12}/identify", path):
                 data = self._read_json()
                 if data is None:

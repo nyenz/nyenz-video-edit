@@ -49,21 +49,22 @@ def test_automation_from_home_to_the_edit_page(live, page, film_id):
     page.evaluate("(id) => { newAuto({ id, name: 'The Test Film 2024 1080p.webm' }); }", film_id)     # not awaited: the dialog stays open
     page.wait_for_selector(".dialog >> text=New automation")
     page.locator(".dialog button", has_text="2").first.click()                       # 2 shorts
-    page.locator(".dialog button", has_text="0:45").click()
+    page.locator(".dialog button", has_text="1:00–1:20").click()
+    page.locator(".dialog button", has_text="Never").click()
     page.locator(".dialog button", has_text="Start").click()
     page.wait_for_selector(".auto-run")
     rid = live.call("GET", "/api/auto")["runs"][0]["id"]
     run = wait_done(live, rid)
     assert run["state"] == "done", run.get("error")
-    assert run["settings"] == {"shorts": 2, "lmin": 45, "lmax": 60, "versions": "both", "mode": "movie"}
+    assert run["settings"] == {"shorts": 2, "lmin": 60, "lmax": 80, "versions": "both", "mode": "movie", "ask": "never"}
     assert run["name"] == "The Test Film (2024)"                                            # the title and year come from the file name
     assert run["kind"]["type"] in ("action", "horror", "comedy", "drama", "mixed")
-    assert [s["key"] for s in run["steps"]] == ["listen", "type", "scenes", "understand", "edit", "sense", "check"]
-    assert [s["state"] for s in run["steps"]] == ["done"] * 7
+    assert [s["key"] for s in run["steps"]] == ["listen", "type", "scenes", "words", "people", "understand", "review", "edit", "sense1", "thin", "sense2", "check"]
+    assert [s["state"] for s in run["steps"]] == ["done"] * 12
     assert run["shorts"] and all(len(s["versions"]) == 2 for s in run["shorts"])
     # the page shows it as ready, with every step ticked, without a reload
     page.wait_for_selector(".auto-run .pill >> text=Ready to check", timeout=15000)
-    assert page.locator(".auto-step.done").count() == 7
+    assert page.locator(".auto-step.done").count() == 12
     page.wait_for_selector(".auto-movie")                                              # what the movie was recognised as (or not)
     # the quiet middle (30..60 s) is left out of every version
     for s in run["shorts"]:
@@ -87,7 +88,7 @@ def test_automation_from_home_to_the_edit_page(live, page, film_id):
 
 
 def test_stop_again_and_delete(live, page, film_id):
-    rid = live.call("POST", "/api/auto", {"source": film_id, "settings": {"shorts": 1, "lmin": 45, "lmax": 60, "versions": "odd"}})["run"]["id"]
+    rid = live.call("POST", "/api/auto", {"source": film_id, "settings": {"shorts": 1, "lmin": 45, "lmax": 60, "versions": "odd", "ask": "never"}})["run"]["id"]
     live.call("POST", f"/api/auto/{rid}/stop", {})
     run = wait_done(live, rid)
     assert run["state"] == "stopped" and run["error"]
@@ -132,7 +133,7 @@ def test_stop_again_and_delete(live, page, film_id):
 
 
 def test_activity_lists_a_working_automation_with_stop(live, page, film_id):
-    rid = live.call("POST", "/api/auto", {"source": film_id, "settings": {"shorts": 1, "lmin": 45, "lmax": 60}})["run"]["id"]
+    rid = live.call("POST", "/api/auto", {"source": film_id, "settings": {"shorts": 1, "lmin": 45, "lmax": 60, "ask": "never"}})["run"]["id"]
     try:
         items = []
         for _ in range(40):
@@ -162,16 +163,17 @@ def test_from_my_own_clips(live, page, film_id):
     page.locator(".dialog button", has_text="Next").click()
     page.wait_for_selector(".dialog >> text=Length of each")
     assert page.locator(".dialog >> text=How many shorts").count() == 0          # one short per clip
-    page.locator(".dialog button", has_text="0:45").click()
+    page.locator(".dialog button", has_text="1:00–1:20").click()
+    page.locator(".dialog button", has_text="Never").click()
     page.locator(".dialog button", has_text="Start").click()
     page.wait_for_function("() => H.runs.length && H.runs[0].settings.mode === 'clips'", timeout=15000)
     rid = live.call("GET", "/api/auto")["runs"][0]["id"]
     run = wait_done(live, rid)
     assert run["state"] == "done", run.get("error")
-    assert [s["key"] for s in run["steps"]] == ["listen", "type", "scenes", "understand", "edit", "sense", "check"]
+    assert [s["key"] for s in run["steps"]] == ["listen", "type", "scenes", "words", "people", "understand", "review", "edit", "sense1", "thin", "sense2", "check"]
     assert len(run["shorts"]) == 1 and run["shorts"][0]["start"] == 0 and len(run["shorts"][0]["versions"]) == 2
     for v in run["shorts"][0]["versions"]:
-        assert v["length"] <= 60.01
+        assert v["length"] <= 80.01
     page.wait_for_selector(".auto-short >> text=Your clip")
     assert not page.errors, page.errors
 
@@ -202,7 +204,7 @@ def test_activity_can_stop_finding_scenes_and_pause_a_light_copy(live, film_id):
 def test_give_the_movie_its_name(live, page, film_id, monkeypatch):
     """A run that did not recognise its movie: 'Give its name' looks it up (Wikipedia faked here) and shows it."""
     from editforge.analysis import movietype
-    rid = live.call("POST", "/api/auto", {"source": film_id, "settings": {"shorts": 1, "lmin": 45, "lmax": 60, "versions": "odd"}})["run"]["id"]
+    rid = live.call("POST", "/api/auto", {"source": film_id, "settings": {"shorts": 1, "lmin": 45, "lmax": 60, "versions": "odd", "ask": "never"}})["run"]["id"]
     wait_done(live, rid)
     asked = []
 
@@ -219,4 +221,30 @@ def test_give_the_movie_its_name(live, page, film_id, monkeypatch):
     assert asked == [("Riddick", 2013)]
     run = next(r for r in live.call("GET", "/api/auto")["runs"] if r["id"] == rid)
     assert run["name"] == "Riddick" and run["kind"]["type"] == "action"
+    assert not page.errors, page.errors
+
+
+def test_the_app_asks_you_about_scenes(live, page, film_id):
+    """Ask: always -> the run waits with the scenes shown; your Skip is used; 'Go on' finishes it."""
+    rid = live.call("POST", "/api/auto", {"source": film_id, "settings": {"shorts": 1, "lmin": 45, "lmax": 60, "versions": "odd", "ask": "always"}})["run"]["id"]
+    for _ in range(240):
+        run = next(r for r in live.call("GET", "/api/auto")["runs"] if r["id"] == rid)
+        if run["state"] != "running" and run["state"] != "waiting":
+            break
+        time.sleep(0.5)
+    assert run["state"] == "review" and run["review"]["rows"]
+    assert any(i["kind"] == "auto" and "your choices" in i["what"] for i in live.call("GET", "/api/activity")["items"])
+    page.goto(f"{live.base}/?phase=auto")
+    page.wait_for_selector(".auto-review .auto-rev")
+    assert page.locator(".auto-run .pill", has_text="Needs you").count() == 1
+    first = run["review"]["rows"][0]
+    page.locator(".auto-rev").first.locator("button", has_text="Skip").click()
+    page.locator(".auto-review button", has_text="Go on with these").click()
+    run = wait_done(live, rid)
+    assert run["state"] == "done", run.get("error")
+    assert run["review"]["choices"][first["id"]] == "skip"
+    v = run["shorts"][0]["versions"][0]
+    proj = live.call("GET", f"/api/projects/{v['id']}")["project"]
+    kept = sum(max(0, min(p["end"], first["end"]) - max(p["start"], first["start"])) for p in proj["pieces"] if not p["off"])
+    assert kept < 0.05                                                  # the scene you skipped is not in it
     assert not page.errors, page.errors

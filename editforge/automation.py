@@ -28,7 +28,7 @@ from .core.errors import EditForgeError
 
 RUN_ID = r"[0-9a-f]{12}"
 HOP = 0.5                       # seconds in one judged step
-RANGES = ((45, 60), (60, 90), (90, 120), (120, 180))     # length of a short: anywhere inside the range
+RANGES = ((60, 80), (80, 100), (90, 110), (100, 120), (120, 140))   # length of a short: anywhere inside the range (1:00 to 2:20)
 PAD = 10.0                      # seconds looked at around a best part (its start and end move onto the nearest scene cut)
 CANDIDATES = 2                  # best parts looked at (for scenes and motion) for every short wanted
 MAX_SHORTS = 12
@@ -359,6 +359,32 @@ def best_window(j: Judged, a: float, b: float, length: float, cuts: Sequence[flo
     return round(max(a, s1), 3), round(min(b, e1), 3), best[0]
 
 
+BEST = (90.0, 110.0)            # the best length for a short: 1:30 to 1:50
+
+
+def covered_by(outer: Tuple[float, float], inner: Tuple[float, float]) -> bool:
+    return inner[0] >= outer[0] - 0.3 and inner[1] <= outer[1] + 0.3
+
+
+def _whisper(cancel: threading.Event) -> Optional[Callable[[str, float, float], List[Any]]]:
+    """Speech to text for a part of a video (Whisper, the captions model on this computer), or None when it is not there."""
+    from .analysis import speech
+    if not speech.whisper_available():
+        return None
+
+    def run(path: str, a: float, b: float) -> List[Any]:
+        import tempfile
+        import subprocess
+        from .core.ffmpeg import get_tools
+        with tempfile.TemporaryDirectory() as tmp:
+            wav = str(Path(tmp) / "part.wav")
+            subprocess.run([get_tools().ffmpeg, "-nostdin", "-v", "error", "-ss", f"{max(0.0, a):.3f}", "-t", f"{b - a:.3f}", "-i", path,
+                            "-vn", "-ac", "1", "-ar", "16000", wav], check=True, timeout=900)
+            words, _lang = speech.transcribe(wav, cancel=cancel)
+        return [speech.Word(w.text, w.start + a, w.end + a) for w in words]
+    return run
+
+
 def _talk_step() -> float:
     from .analysis import talk
     return talk.STEP
@@ -414,20 +440,22 @@ def clean_settings(raw: Any) -> Dict[str, Any]:
             length = float(raw.get("length") or 0)
         except (TypeError, ValueError):
             length = 0.0
-        lmin, lmax = (round(length * 0.9), length) if length else (90.0, 120.0)
+        lmin, lmax = (round(length * 0.9), length) if length else (90.0, 110.0)
     lmax = max(15.0, min(600.0, lmax))
     lmin = max(10.0, min(lmax, lmin or lmax * 0.9))
     return {"shorts": max(1, min(MAX_SHORTS, shorts)), "lmin": round(lmin), "lmax": round(lmax),
-            "versions": "odd" if raw.get("versions") == "odd" else "both", "mode": "clips" if raw.get("mode") == "clips" else "movie"}
+            "versions": "odd" if raw.get("versions") == "odd" else "both", "mode": "clips" if raw.get("mode") == "clips" else "movie",
+            "ask": raw.get("ask") if raw.get("ask") in ("unsure", "always", "never") else "unsure"}
 
 
+_COMMON = (("words", "Read what is said", 0.06), ("people", "Find the people", 0.08), ("understand", "Understand the scenes", 0.03),
+           ("review", "Your choices", 0.01), ("edit", "Odd / Even", 0.01), ("sense1", "Make sense 1: mend the split", 0.02),
+           ("thin", "Every 4th second", 0.01), ("sense2", "Make sense 2: flow and story", 0.04), ("check", "Viewer check", 0.02))
 STEPS = {
-    "movie": (("listen", "Listen to the movie", 0.2), ("type", "Recognise the movie", 0.03),
-              ("scenes", "Find the scenes in the best parts", 0.55), ("understand", "Understand the scenes", 0.05),
-              ("edit", "Odd / Even, every 4th second", 0.03), ("sense", "Make it make sense", 0.08), ("check", "Check the flow", 0.06)),
-    "clips": (("listen", "Listen to your clips", 0.22), ("type", "Recognise the movie", 0.03),
-              ("scenes", "Find the scenes", 0.5), ("understand", "Understand the scenes", 0.06),
-              ("edit", "Odd / Even, every 4th second", 0.03), ("sense", "Make it make sense", 0.09), ("check", "Check the flow", 0.07)),
+    "movie": (("listen", "Listen to the movie", 0.18), ("type", "Recognise the movie", 0.02),
+              ("scenes", "Find the scenes in the best parts", 0.52)) + _COMMON,
+    "clips": (("listen", "Listen to your clips", 0.2), ("type", "Recognise the movie", 0.02),
+              ("scenes", "Find the scenes", 0.5)) + _COMMON,
 }
 
 
@@ -441,6 +469,7 @@ class Runs:
         self._lock = threading.Lock()                     # one run at a time (looking at a movie uses the whole computer)
         self._file_lock = threading.RLock()
         self._cancel: Dict[str, threading.Event] = {}
+        self._review: Dict[str, Any] = {}              # a run waiting for your choices: its event (and then the choices)
         # Runs live in memory: the page reads them from here, never from the files while they are being saved
         # (on Windows, saving a file another thread is reading fails with 'Access is denied').
         self._mem: Dict[str, Dict[str, Any]] = {}
@@ -452,7 +481,7 @@ class Runs:
             if not isinstance(d, dict) or not re.fullmatch(RUN_ID, str(d.get("id") or "")):
                 continue
             self._mem[d["id"]] = d
-            if d.get("state") in ("running", "waiting"):          # the app was closed while it was working
+            if d.get("state") in ("running", "waiting", "review"):          # the app was closed while it was working
                 d.update(state="stopped", error="The app was closed while this was working. Press Run again.", ended=time.time())
                 self._write(d, must=False)
 
@@ -591,18 +620,29 @@ class Runs:
         threading.Thread(target=self._run, args=(rid,), name="editforge-auto", daemon=True).start()
         return d
 
+    def choose(self, rid: str, choices: Any, decide: bool = False) -> Dict[str, Any]:
+        """Your choices for the scenes shown (or 'decide for me': the app's suggestions). The run goes on."""
+        d = self.load(rid)
+        ev = self._review.get(rid)
+        if d.get("state") != "review" or ev is None:
+            raise EditForgeError("This automation is not waiting for your choices.", "")
+        self._review[rid + ":choices"] = {} if decide or not isinstance(choices, dict) else {str(k)[:20]: str(v) for k, v in choices.items()}
+        self._review.pop(rid, None)
+        ev.set()
+        return d
+
     def stop(self, rid: str) -> Dict[str, Any]:
         d = self.load(rid)
         ev = self._cancel.get(rid)
         if ev:
             ev.set()
-        if d.get("state") in ("running", "waiting"):
+        if d.get("state") in ("running", "waiting", "review"):
             d = self._update(rid, state="stopped", error="Stopped by you.", ended=time.time())
         return d
 
     def again(self, rid: str) -> Dict[str, Any]:
         d = self.load(rid)
-        if d.get("state") in ("running", "waiting"):
+        if d.get("state") in ("running", "waiting", "review"):
             raise EditForgeError("This one is still working.", "Wait for it, or press Stop.")
         name = d.get("name") if d.get("typed") or not d.get("sources") else ""
         return self.start(d["source"], d.get("settings"), str(name or ""), d.get("sources") or None, d.get("hints") or None)
@@ -611,7 +651,7 @@ class Runs:
         """You give the movie's name: it is looked up now. Run again edits with it."""
         from .analysis import movietype
         d = self.load(rid)
-        if d.get("state") in ("running", "waiting"):
+        if d.get("state") in ("running", "waiting", "review"):
             raise EditForgeError("This one is still working.", "Wait for it, or press Stop.")
         title, year = movietype.parse_title(name)
         if len(title) < 2:
@@ -633,7 +673,7 @@ class Runs:
     def delete(self, rid: str) -> bool:
         """Into the trash of Automation, with the projects it made (Restore brings both back). It is stopped first."""
         d = self.load(rid)
-        if d.get("state") in ("running", "waiting"):
+        if d.get("state") in ("running", "waiting", "review"):
             d = self.stop(rid)
         st = self.state
         from .core.cache import atomic_write_json
@@ -673,7 +713,7 @@ class Runs:
     def purge(self, rid: str) -> bool:
         """Gone for good. Its projects stay in the trash of Edit, where they can still be restored."""
         d = self.load(rid)
-        if d.get("state") in ("running", "waiting"):
+        if d.get("state") in ("running", "waiting", "review"):
             self.stop(rid)
         st = self.state
         from .core.cache import atomic_write_json
@@ -882,11 +922,57 @@ class Runs:
             q["cuts"] = sorted(exact)
         self._step(rid, "scenes", state="done", progress=1.0, note=note)
 
-        # 4. understand the scenes: shots, places, whole sentences, action hits, dead shots
-        from .analysis import story
+        # 4. what is said: the movie's subtitles, a subtitle file, or speech to text
+        from .analysis import story, words as words_mod, people as people_mod
+        self._step(rid, "words", state="running")
+        tick = self._ticker(rid, "words")
+        kind = self.load(rid).get("kind") or {}
+        names: List[str] = []
+        if kind.get("how") == "wikipedia":
+            names = words_mod.key_names(movietype.plot(kind.get("page") or ""))
+            if names:
+                self._update(rid, kind=dict(kind, names=names[:12]))
+        hows: Dict[str, int] = {}
+        nlines = 0
+        for n, q in enumerate(picks, 1):
+            if cancel.is_set():
+                raise EditForgeError("Stopped.", "")
+            x = q["item"]
+            movie, parts = self._origin(x["file"]) if cfg["mode"] == "clips" else (None, None)
+            q["lines"], how = words_mod.get_lines(x["path"], q["start"], q["end"], movie=movie, parts=parts,
+                                                 cache_dir=self.folder / "cache", whisper=_whisper(cancel),
+                                                 fingerprint=st.fingerprint)
+            hows[how or "none"] = hows.get(how or "none", 0) + 1
+            nlines += len(q["lines"])
+            tick(n / len(picks))
+        src_note = {"subtitles": "from the movie's subtitles", "subtitle file": "from a subtitle file",
+                    "speech to text": "by speech to text", "none": ""}
+        where = ", ".join(src_note[h] for h in hows if src_note.get(h))
+        self._step(rid, "words", state="done", progress=1.0,
+                   note=(f"{nlines} lines read {where}." if nlines else "No words found (no subtitles, no speech to text): judged by the sound.")
+                        + (f" Story names: {', '.join(names[:4])}." if names else ""))
+
+        # 5. who is on screen: people and close-ups (emotion, Murch's first rule)
+        self._step(rid, "people", state="running")
+        tick = self._ticker(rid, "people")
+        need = sum(q["end"] - q["start"] for q in picks) or 1.0
+        done_s = 0.0
+        found_any = False
+        for q in picks:
+            d0 = done_s
+            q["looks"] = people_mod.look(q["item"]["path"], q["start"], q["end"], cancel,
+                                         lambda f, d0=d0, q=q: tick((d0 + f * (q["end"] - q["start"])) / need), st.home)
+            found_any = found_any or bool(q["looks"])
+            done_s += q["end"] - q["start"]
+        if cancel.is_set():
+            raise EditForgeError("Stopped.", "")
+        self._step(rid, "people", state="done", progress=1.0,
+                   note="People and close-ups found." if found_any else "The person finder is not on this computer yet (it needs internet once): skipped.")
+
+        # 6. understand the scenes: shots, places, lines, questions and answers, hits, dead shots, importance
         self._step(rid, "understand", state="running")
         tick = self._ticker(rid, "understand")
-        tot = {"shots": 0, "scenes": 0, "sentences": 0, "beats": 0, "dead": 0}
+        tot: Dict[str, int] = {}
         for n, q in enumerate(picks, 1):
             x, j = q["item"], q["item"]["judged"]
             arrs = {"talk": j.speech, "loud": j.loud, "motion": j.motion, "score": j.score, "mraw": x.get("mraw") or [99.0] * len(j.speech),
@@ -898,16 +984,68 @@ class Runs:
             still = max(story.STILL, _pct(mr, 0.1)) if mr else story.STILL
             quiet = _pct(x["db"][i0:i1], 0.3) if x["db"][i0:i1] else -200.0
             q["reading"] = story.read_clip((q["start"], q["end"]), q["cuts"], x["probs"], _talk_step(), fine,
-                                           lambda name, a, b, arrs=arrs, j=j: j.mean(arrs[name], a, b), q["feats"], floor, still, quiet)
+                                           lambda name, a, b, arrs=arrs, j=j: j.mean(arrs[name], a, b), q["feats"], floor, still, quiet,
+                                           lines=q["lines"], names=names, people=q["looks"] or None)
             for key, v in q["reading"].counts().items():
-                tot[key] += v
+                tot[key] = tot.get(key, 0) + v
             tick(n / len(picks))
         self._step(rid, "understand", state="done", progress=1.0,
-                   note=f"{tot['shots']} shots, {tot['scenes']} places, {tot['sentences']} sentences, {tot['beats']} hits, {tot['dead']} dead.")
+                   note=f"{tot.get('scenes', 0)} scenes, {tot.get('shots', 0)} shots, {tot.get('sentences', 0)} sentences, "
+                        f"{tot.get('exchanges', 0)} questions answered, {tot.get('beats', 0)} hits, {tot.get('close', 0)} close-ups, {tot.get('dead', 0)} dead.")
 
-        # 5. the pattern: Odd / Even versions, every 4th second removed (the same as the Edit buttons)
+        # 7. your choices: the scenes the app is unsure of (or all, or none) are shown to you
+        self._step(rid, "review", state="running")
+        rows = []
+        for k, q in enumerate(picks, 1):
+            for pl in q["reading"].places:
+                rows.append({"id": f"{k}-{pl.index}", "short": k, "file": q["item"]["file"], "start": round(pl.span[0], 3),
+                             "end": round(pl.span[1], 3), "suggest": pl.suggest, "sure": pl.sure, "why": pl.why,
+                             "lines": pl.lines, "importance": pl.importance})
+        ask = cfg.get("ask", "unsure")
+        unsure = [r_ for r_ in rows if not r_["sure"]]
+        choices: Dict[str, str] = {r_["id"]: r_["suggest"] for r_ in rows}
+        plan_note = self._length_plan(picks, lmin, lmax)
+        if rows and (ask == "always" or (ask == "unsure" and unsure)):
+            ev = threading.Event()
+            self._review[rid] = ev
+            self._update(rid, state="review", review={"rows": rows, "plan": plan_note, "asked": len(rows if ask == "always" else unsure)})
+            self._step(rid, "review", note=f"Waiting for you: {len(unsure)} scene(s) the app is not sure of." if ask == "unsure"
+                       else f"Waiting for you: {len(rows)} scenes.")
+            while not ev.wait(0.5):
+                if cancel.is_set():
+                    raise EditForgeError("Stopped.", "")
+            got = self._review.pop(rid + ":choices", None) or {}
+            for key, v in (got.items() if isinstance(got, dict) else []):
+                if key in choices and v in ("must", "keep", "skip"):
+                    choices[key] = v
+            self._update(rid, state="running", review=dict(self.load(rid).get("review") or {}, choices=choices))
+            how = "your choices"
+        else:
+            how = "decided by the app" + (" (it was sure of every scene)" if rows and ask == "unsure" else "")
+            self._update(rid, review={"rows": rows, "plan": plan_note, "choices": choices, "asked": 0})
+        if how != "your choices":                        # deciding alone: only sure skips; an unsure one stays
+            for r_ in rows:
+                if choices[r_["id"]] == "skip" and not r_["sure"]:
+                    choices[r_["id"]] = "keep"
+        counts = {v: list(choices.values()).count(v) for v in ("must", "keep", "skip")}
+        for k, q in enumerate(picks, 1):
+            r_ = q["reading"]
+            q["protect"], q["banned"] = [], []
+            for pl in r_.places:
+                c = choices.get(f"{k}-{pl.index}", pl.suggest)
+                if c == "skip":
+                    q["banned"].append(pl.span)
+                elif c == "must":
+                    if how == "your choices":            # you said so: the whole scene
+                        q["protect"].append(pl.span)
+                    else:                                # the app thinks so: what is said and the hits in it
+                        q["protect"] += [u.span for u in r_.units if covered_by(pl.span, u.span) and u.kind in ("exchange", "sentence", "beat")]
+        self._step(rid, "review", state="done", progress=1.0,
+                   note=f"{counts['must']} must keep, {counts['keep']} keep, {counts['skip']} skip ({how}). {plan_note}")
+
+        # 8. the pattern, with 'make it make sense' after each cutting step
         self._step(rid, "edit", state="running")
-        work = []                                         # (pick, clip project, label, version pieces, thinned)
+        work = []
         for k, q in enumerate(picks, 1):
             if cancel.is_set():
                 raise EditForgeError("Stopped.", "")
@@ -921,35 +1059,55 @@ class Runs:
                           "notes": {}, "file": x["file"]}
             odd, even = project_mod.odd_even(project_mod.clean_project(clip, dur)["pieces"])
             for label, plist in [("Odd", odd)] + ([("Even", even)] if cfg["versions"] == "both" else []):
-                work.append({"q": q, "base": base, "label": label, "plist": plist, "thinned": project_mod.thin_pieces(plist)})
+                work.append({"q": q, "base": base, "label": label, "plist": plist, "dur": dur})
         self._step(rid, "edit", state="done", progress=1.0, note=f"{len(work)} version{'s' if len(work) != 1 else ''} made.")
 
-        # 6. make it make sense
-        self._step(rid, "sense", state="running")
-        tick = self._ticker(rid, "sense")
-        sums = {"finished": 0, "beats": 0, "dead": 0, "openings": 0, "flashes": 0}
+        self._step(rid, "sense1", state="running")
+        tick = self._ticker(rid, "sense1")
+        s1 = {"finished": 0, "beats": 0, "exchanges": 0}
+        for n, w in enumerate(work, 1):
+            q = w["q"]
+            kept0 = [(p["start"], p["end"]) for p in w["plist"] if not p.get("off")]
+            w["s1"], notes1 = story.sense_one(q["reading"], kept0, q["protect"], q["banned"])
+            for key in s1:
+                s1[key] += notes1.get(key, 0)
+            tick(n / len(work))
+        self._step(rid, "sense1", state="done", progress=1.0,
+                   note=f"Mended what the 2 s split broke: {s1['finished']} sentences, {s1['exchanges']} questions and answers, {s1['beats']} hits.")
+
+        self._step(rid, "thin", state="running")
+        for w in work:
+            pieces1 = project_mod.clean_project({"name": "x", "source": "x", "pieces": [{"start": a, "end": b} for a, b in w["s1"]]},
+                                                w["dur"])["pieces"]
+            w["thinned"] = project_mod.thin_pieces(pieces1)
+        self._step(rid, "thin", state="done", progress=1.0, note="Every 4th second taken out.")
+
+        self._step(rid, "sense2", state="running")
+        tick = self._ticker(rid, "sense2")
+        sums = {"finished": 0, "beats": 0, "exchanges": 0, "dead": 0, "openings": 0, "flashes": 0, "hook": 0, "ending": 0}
         for n, w in enumerate(work, 1):
             if cancel.is_set():
                 raise EditForgeError("Stopped.", "")
+            q = w["q"]
             kept = [(p["start"], p["end"]) for p in w["thinned"] if not p.get("off")]
-            removed = [(p["start"], p["end"]) for p in w["thinned"] if p.get("off")]
-            w["kept"], w["notes"] = story.plan(w["q"]["reading"], kept, removed, lmin, lmax)
-            w["removed"] = removed
+            w["removed"] = [(p["start"], p["end"]) for p in w["thinned"] if p.get("off")]
+            w["kept"], w["notes"] = story.plan(q["reading"], kept, w["removed"], lmin, lmax, q["protect"], q["banned"])
             for key in sums:
                 sums[key] += int(w["notes"].get(key) or 0)
             tick(n / len(work))
-        self._step(rid, "sense", state="done", progress=1.0,
-                   note=f"{sums['finished']} sentences finished, {sums['beats']} hits given their run-up, {sums['dead']} dead shots and "
-                        f"{sums['flashes']} flashes out, {sums['openings']} scene openings back.")
+        self._step(rid, "sense2", state="done", progress=1.0,
+                   note=f"{sums['finished']} sentences and {sums['exchanges']} answers finished, {sums['beats']} hits given their run-up, "
+                        f"{sums['dead']} dead shots and {sums['flashes']} flashes out, {sums['openings']} scene openings back; "
+                        f"story: {sums['hook']} weak start and {sums['ending']} weak end piece(s) cut.")
 
-        # 7. check the flow, and save
+        # 9. the viewer check, and save
         self._step(rid, "check", state="running")
         tick = self._ticker(rid, "check")
-        problems = {"cut": 0, "flash": 0, "short": 0, "long": 0}
+        found: Dict[str, int] = {}
         for n, w in enumerate(work, 1):
             q = w["q"]
             nt = w["notes"]
-            pieces = story.to_pieces(w["kept"], w["removed"], w["q"]["reading"].cuts)
+            pieces = story.to_pieces(w["kept"], w["removed"], q["reading"].cuts)
             if len(pieces) > project_mod.MAX_PIECES or not any(not p["off"] for p in pieces):
                 pieces = w["thinned"]                    # never an empty or too large project
             v = st.save_project(uuid.uuid4().hex[:12], {
@@ -959,28 +1117,59 @@ class Runs:
             self._mark(v["id"], rid)
             q["entry"]["versions"].append(v["id"])
             length = round(project_mod.step_length(project_mod.clean_project(v, q["item"]["info"].duration)["pieces"]), 2)
-            q["entry"]["notes"][w["label"].lower()] = dict(nt, length=length, scenes=len([p for p in pieces if not p["off"]]))
-            problems["cut"] += int(nt.get("cut_sentences") or 0)
-            problems["flash"] += int(nt.get("flash_cuts") or 0)
-            problems["short"] += 1 if length < lmin - 0.5 else 0
-            problems["long"] += 1 if length > lmax + 0.5 else 0
-            if w is work[-1] or work[n]["q"] is not q:       # the last version of this short: show it
+            issues = story.viewer(q["reading"], w["kept"], lmin, lmax, BEST)
+            for it in issues:
+                key = re.sub(r"^\d+\s*|\(\d+ s\)|\d+ s: ", "", it).strip()
+                found[key] = found.get(key, 0) + 1
+            q["entry"]["notes"][w["label"].lower()] = dict(nt, length=length, scenes=len([p for p in pieces if not p["off"]]), issues=issues)
+            if w is work[-1] or work[n]["q"] is not q:
                 with self._file_lock:
                     dd = self.load(rid)
                     dd["shorts"].append(q["entry"])
                     self._write(dd)
             tick(n / len(work))
-        issues = []
-        if problems["cut"]:
-            issues.append(f"{problems['cut']} sentence(s) still cut (no room in the length)")
-        if problems["flash"]:
-            issues.append(f"{problems['flash']} very short shot(s) (under a quarter second)")
-        if problems["short"]:
-            issues.append(f"{problems['short']} shorter than {int(lmin)} s: not enough good parts")
-        if problems["long"]:
-            issues.append(f"{problems['long']} longer than {int(lmax)} s: a sentence did not fit")
         self._step(rid, "check", state="done", progress=1.0,
-                   note=("All good: no sentence cut, no flash, all inside the length." if not issues else "Check: " + "; ".join(issues) + "."))
+                   note=("All good: no line cut, no flash, a strong start and end, the best length." if not found else
+                         "Check: " + "; ".join(f"{k} ({v})" for k, v in found.items()) + "."))
+
+    def _length_plan(self, picks: List[Dict[str, Any]], lmin: float, lmax: float) -> str:
+        """Before cutting: how much is worth keeping, and what the pattern will leave."""
+        worth = 0.0
+        for q in picks:
+            r_ = q["reading"]
+            worth += sum(pl.span[1] - pl.span[0] for pl in r_.places if pl.suggest != "skip")
+        n = max(1, len(picks))
+        each = worth / n
+        left = each * 0.5 * 0.75
+        m = lambda t: f"{int(t // 60)}:{int(t % 60):02d}"
+        if left > lmax:
+            return f"About {m(each)} worth keeping per short; after Odd / Even and every 4th second about {m(left)}: the least important parts go."
+        if left < lmin:
+            return f"About {m(each)} worth keeping per short; after Odd / Even and every 4th second only about {m(left)}: the best removed seconds come back."
+        return f"About {m(each)} worth keeping per short; about {m(left)} after the cuts: inside the range."
+
+    def _origin(self, file_id: str) -> Tuple[Optional[str], Optional[List[Tuple[float, float]]]]:
+        """A clip made in the app: the movie it was cut from and where (its parts). Else (None, None)."""
+        st = self.state
+        try:
+            lib = {c["file"]: c for c in st.clip_library()}
+            c = lib.get(file_id)
+            if not c or not c.get("clipset"):
+                return None, None
+            cs = next((x for x in st.all_clipsets() if x["id"] == c["clipset"]), None)
+            if not cs:
+                return None, None
+            job = st.store.get(c["job"]) if hasattr(st.store, "get") else None
+            opts = (job or {}).get("options") or {}
+            clip = next((x for x in cs.get("clips") or [] if isinstance(x, dict) and x.get("id") == opts.get("clip")), None)
+            if not clip:
+                clip = next((x for x in cs.get("clips") or [] if isinstance(x, dict) and (x.get("made") or {}).get("job") == c["job"]), None)
+            if not clip or not clip.get("parts"):
+                return None, None
+            parts = [(float(p["start"]), float(p["end"])) for p in clip["parts"]]
+            return st.resolve_input(str(cs.get("source") or "")), parts
+        except Exception:  # noqa: BLE001 - not found: the clip's own words are used
+            return None, None
 
     def _mark(self, pid: str, rid: str) -> None:
         """Tag a project as made by this run (shown under Automation, not in the Edit list)."""

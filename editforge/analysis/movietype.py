@@ -94,7 +94,11 @@ def pick_page(pages: List[Dict[str, Any]], title: str, year: Optional[int]) -> O
         sc = 2.0 - 0.1 * p.get("index", 0)
         if year and str(year) in first:
             sc += 2
-        name = set(re.findall(r"[a-z0-9]+", str(p.get("title") or "").lower()))
+        name = set(re.findall(r"[a-z0-9]+", film_name(str(p.get("title") or "")).lower()))
+        q = set(re.findall(r"[a-z0-9]+", title.lower()))
+        alike = len(q & name) / max(1, len(q | name))           # the film's title must be (nearly) the name looked for
+        if alike < 0.5 and not (name and name <= q and len(name) >= 2):
+            continue
         if words:
             sc += 2 * len(words & name) / len(words)
         if sc > best_score:
@@ -149,3 +153,20 @@ def from_sound(speech: Sequence[float], db: Sequence[float]) -> Dict[str, Any]:
     burst = sum(1 for v in db if v > mid + 15) / len(db)
     kind = "action" if burst > 0.06 else "drama" if talk > 0.35 and burst < 0.03 else "mixed"
     return {"type": kind, "how": "sound", "page": "", "line": f"talking {round(talk * 100)} %, loud bursts {round(burst * 100)} %"}
+
+
+def plot(page: str, timeout: float = TIMEOUT) -> str:
+    """The 'Plot' section of a film's Wikipedia page (plain text), or '' (no internet, no such section)."""
+    if not page:
+        return ""
+    try:
+        data = _get({"action": "query", "prop": "extracts", "explaintext": 1, "exsectionformat": "wiki", "redirects": 1,
+                     "titles": page}, timeout)
+    except Exception:  # noqa: BLE001
+        return ""
+    pages = (data.get("query") or {}).get("pages") or []
+    if isinstance(pages, dict):
+        pages = list(pages.values())
+    text = str((pages[0] if pages else {}).get("extract") or "")
+    m = re.search(r"^==\s*(Plot|Synopsis|Plot summary|Story)\s*==\s*$(.*?)(?=^==[^=]|\Z)", text, re.M | re.S | re.I)
+    return (m.group(2).strip() if m else "")[:20000]
