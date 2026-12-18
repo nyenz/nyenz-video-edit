@@ -142,3 +142,24 @@ def test_a_weak_start_is_cut_for_a_strong_hook():
     r.score = lambda a, b: 0.1 if b <= 8.01 else 0.8
     k, notes = S.plan(r, [(0, 30)], [], 10, 40)
     assert notes["hook"] >= 1 and k[0][0] >= 4.0
+
+
+def test_improve_options_on_selected_sections():
+    from editforge.analysis import words as W
+    r, _ = lined(40, [10, 20, 30], [W.Line(12, 14, "Where is he?"), W.Line(14.4, 15.5, "Gone.")], still=[(20, 30)])
+    win = (0.0, 40.0)
+    r.shots[2].dead = True                                                      # 20..30: nothing happens
+    k, rem, msg = S.improve(r, [(12.5, 13.5)], [], "words", win)               # half a question: finished with its answer
+    assert S.covered(k, (12, 15.5)) > 3.3 and "finished" in msg
+    k, rem, msg = S.improve(r, [(0, 40)], [], "tighten", win)                   # the dead shot goes, every word stays
+    assert S.covered(k, (21, 29)) == 0 and S.covered(k, (12, 15.5)) > 3.4
+    assert S.covered(rem, (21, 29)) > 7                                         # what went is kept, switched off
+    k, rem, msg = S.improve(r, [(0, 8)], [], "breathe", win)
+    assert S.total(k) > 8.3
+    k, rem, msg = S.improve(r, [(0, 40)], [], "fit", win, seconds=12)
+    assert S.total(k) <= 12.01 and S.covered(k, (12, 15.5)) in (0, pytest_approx(3.5))
+
+
+def pytest_approx(v):
+    import pytest
+    return pytest.approx(v, abs=0.2)

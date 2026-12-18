@@ -763,6 +763,35 @@ async function autoName(r) {
     await loadAll();
   } catch (e) { toast(errText(e), true); }
 }
+/** Compare with my edit: choose your own finished edit; its sound shows which parts of the clip you kept. */
+async function autoCompare(r) {
+  try {
+    const d = await chooseFile("video");
+    if (!d) return;
+    await api("/api/auto/" + r.id + "/compare", { method: "POST", json: { edit: d.id } });
+    toast("Comparing with " + d.name + "…");
+    await loadAll();
+  } catch (e) { toast(errText(e), true); }
+}
+function autoCompared(r) {
+  const c = r.compare;
+  const head = el("div", { class: "t" }, el("b", { text: "Compared with your edit: " + (c.file || "") }));
+  const box = el("div", { class: "auto-compare" }, head);
+  if (c.state === "working") { head.append(el("small", { text: "Matching its sound… " + Math.round((c.progress || 0) * 100) + " %" })); return box; }
+  if (c.state === "failed") { box.classList.add("bad"); head.append(el("small", { text: c.error || "It could not be compared." })); return box; }
+  const span = (x) => mss(x[0]) + "–" + mss(x[1]);
+  for (const v of c.results || []) {
+    box.append(el("div", { class: "auto-cmp-row" },
+      el("span", { class: "auto-cmp-pct num" + (v.alike >= 70 ? " good" : v.alike < 40 ? " low" : ""), text: v.alike + " %" }),
+      el("div", { class: "t" },
+        el("b", { text: (v.name || "Version") + " · " + v.alike + " % alike" + (v.cuts !== null && v.cuts !== undefined ? " · " + v.cuts + " % of your cuts matched" : "") }),
+        el("small", { class: "num", text: "Yours " + mss(v.yours) + ", this one " + mss(v.mine) + "." }),
+        v.missing.length ? el("small", { text: "You kept, it left out: " + v.missing.map(span).join(", ") }) : null,
+        v.extra.length ? el("small", { text: "It kept, you left out: " + v.extra.map(span).join(", ") }) : null),
+      btn("Open", { cls: "sm ghost", onclick: () => { location.href = "/edit?p=" + v.version; } })));
+  }
+  return box;
+}
 /** The scenes the app wants your word on: each with a picture, why, and Must keep / Keep / Skip. */
 const REVIEW = {};                                         // run id -> your picks so far (kept while the page redraws)
 function autoReview(r) {
@@ -831,7 +860,10 @@ function autoCard(r) {
     acts.append(btn("Restore", { icon: "restore", cls: "sm", title: "Back to Automation, with the projects it made", onclick: () => autoDo(r, "restore") }));
     acts.append(btn("Delete forever", { icon: "trash", cls: "sm ghost danger", onclick: () => autoDo(r, "purge") }));
   } else if (busy) acts.append(btn("Stop", { icon: "x", cls: "sm ghost", onclick: () => autoDo(r, "stop") }));
-  else acts.append(btn("Run again", { icon: "restore", cls: "sm ghost", title: "The same movie and settings, as a new automation", onclick: () => autoDo(r, "again") }));
+  else {
+    if (r.state === "done") acts.append(btn("Compare with my edit", { icon: "layers", cls: "sm ghost", title: "Your own edit of the same clip or movie: how alike each version is, and what differs", onclick: () => autoCompare(r) }));
+    acts.append(btn("Run again", { icon: "restore", cls: "sm ghost", title: "The same movie and settings, as a new automation", onclick: () => autoDo(r, "again") }));
+  }
   if (!r.trashed) acts.append(btn("", { icon: "trash", cls: "sm ghost", title: "Move to the trash (you can restore it with its projects)", onclick: () => autoDo(r, "delete") }));
   const shorts = el("div", { class: "auto-shorts" });
   for (const s of r.shorts) {
@@ -856,6 +888,7 @@ function autoCard(r) {
       el("span", { class: "pill" + cls, text: label }), acts),
     r.error ? el("p", { class: "auto-err", text: r.error }) : null,
     r.state === "review" && r.review ? autoReview(r) : null,
+    r.compare && !r.trashed ? autoCompared(r) : null,
     autoMovie(r),
     busy ? el("div", { class: "auto-total" },
       el("span", { class: "auto-pct num", text: r.state === "waiting" ? "Waiting" : Math.floor((r.overall || 0) * 100) + " %" }),
@@ -885,7 +918,7 @@ function renderAuto() {
   }
   for (const r of list) grid.append(autoCard(r));
   clearTimeout(H.autoTimer);
-  if (H.runs.some((r) => r.state === "running" || r.state === "waiting" || (r.state === "review" && !H.reviewing))) {
+  if (H.runs.some((r) => r.state === "running" || r.state === "waiting" || (r.state === "review" && !H.reviewing) || (r.compare && r.compare.state === "working"))) {
     H.autoTimer = setTimeout(async () => {
       if (H.phase !== "auto") return;
       try { H.runs = (await api("/api/auto")).runs; } catch (e) { /* tried again next time */ }

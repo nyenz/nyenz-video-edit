@@ -663,3 +663,67 @@ def to_pieces(k: Sequence[Span], removed: Sequence[Span], cuts: Sequence[float])
                     out.append({"start": round(x, 4), "end": round(y, 4), "off": is_off})
     out.sort(key=lambda p: p["start"])
     return out
+
+
+# ------------------------------------------------------------------------------------------------ Improve (Edit page)
+IMPROVE = ("sense", "words", "smooth", "tighten", "breathe", "fit")
+BREATHE = 0.5               # seconds a reaction is given (within its shot)
+PAUSE = 0.4                 # a silent gap longer than this inside kept time is a pause (Tighten takes it out)
+
+
+def improve(r: Reading, kept: Sequence[Span], removed: Sequence[Span], how: str, window: Span,
+            seconds: Optional[float] = None) -> Tuple[List[Span], List[Span], str]:
+    """One of the Improve options on selected sections. Returns (kept, removed, what was done, in plain words).
+    Nothing goes outside ``window`` (between the sections you did not select)."""
+    k = inter(norm(kept), [window])
+    rem = inter(norm(removed), [window])
+    unit_spans = [u.span for u in r.units]
+    cores = [u.core or u.span for u in r.units]
+    msg = ""
+    if how == "sense":
+        k2, n = plan(r, k, rem, 0.0, 1e9, story=False)
+        msg = (f"{n['finished']} sentences and {n['exchanges']} answers finished, {n['beats']} hits given their run-up, "
+               f"{n['dead']} dead shots and {n['flashes']} flashes out, {n['openings']} scene openings back.")
+        k = k2
+    elif how == "words":
+        k, n = sense_one(r, k)
+        msg = f"{n['finished']} sentences and {n['exchanges']} questions and answers finished."
+    elif how == "smooth":
+        before = len(norm(k))
+        k = _snap_edges(norm(k), r.cuts, unit_spans)
+        k, flashes = _slivers(k, r, cores)
+        filled = [(b, c) for (_, b), (c, _) in zip(k, k[1:]) if c - b < GLITCH and r.shot_at(b - 1e-3) is r.shot_at(c + 1e-3)]
+        k = add(k, filled)
+        msg = f"Cuts put on the shot changes, {flashes} flashes and {len(filled)} glitches out ({before} pieces before, {len(norm(k))} now)."
+    elif how == "tighten":
+        before = total(k)
+        for sh in r.shots:
+            if sh.dead:
+                k = sub(k, sub([sh.span], unit_spans))
+        talk = [u.span for u in r.units]
+        gaps = []
+        for a, b in sub(k, talk):                          # time with nothing said or hit
+            sh = r.shot_at((a + b) / 2)
+            quiet = r.score(a, b) < 0.35
+            if b - a > PAUSE and quiet and not (sh and sh.close >= CLOSE_UP):
+                gaps.append((a + 0.1, b - 0.1))             # a breath stays at each side
+        k = sub(k, gaps)
+        k = [s for s in k if s[1] - s[0] >= 0.25]
+        msg = f"{round(before - total(k), 1)} s of pauses and dead time taken out; every word stays."
+    elif how == "breathe":
+        before = total(k)
+        out = []
+        spans = norm(k)
+        for i, (a, b) in enumerate(spans):
+            sh = r.shot_at(b - 1e-3)
+            nxt = spans[i + 1][0] if i + 1 < len(spans) else window[1]
+            to = min(b + BREATHE, sh.span[1] if sh else b + BREATHE, nxt, window[1])
+            out.append((a, max(b, to)))
+        k = norm(out)
+        msg = f"{round(total(k) - before, 1)} s of reactions given back."
+    elif how == "fit" and seconds:
+        k, n = plan(r, k, rem, max(0.5, seconds - 0.5), seconds, story=False)
+        msg = f"Fitted to {round(total(k), 1)} s with whole pieces (no sentence cut)."
+    k = inter(norm(k), [window])
+    rem = sub(add(rem, sub(kept, k)), k)                   # what was taken out stays, switched off, to put back by hand
+    return k, inter(rem, [window]), msg

@@ -390,6 +390,55 @@ def _talk_step() -> float:
     return talk.STEP
 
 
+def read_range(state: Any, file_id: str, a: float, b: float, cancel: Optional[threading.Event] = None) -> Any:
+    """A story.Reading of a..b of a video (for Improve in the Edit page): only that part is listened to and looked at."""
+    import numpy as np
+    from .analysis import story, talk, words as words_mod
+    from .core.media import probe_media
+    cancel = cancel or threading.Event()
+    path = state.resolve_input(file_id)
+    info = probe_media(path)
+    a, b = max(0.0, a), min(info.duration, b)
+    n = max(1, int(math.ceil(info.duration / HOP)))
+    speech, db, probs, fine = [0.0] * n, [-90.0] * n, [0.0] * int(a / talk.STEP), [-90.0] * int(a / 0.05)
+    if info.has_audio:
+        wav = talk.read_audio(path, a, b - a)
+        probs += talk.Listener().probs(wav)
+        per, fper = int(HOP * talk.SR), int(0.05 * talk.SR)
+        for k in range(int(math.ceil(len(wav) / per))):
+            part = wav[k * per:(k + 1) * per].astype(np.float64)
+            i = int(a / HOP) + k
+            if i < n and len(part):
+                db[i] = 20 * math.log10(max(float(np.sqrt(np.mean(part ** 2))), 1e-5))
+        usable = len(wav) // fper * fper
+        if usable:
+            blocks = wav[:usable].astype(np.float64).reshape(-1, fper)
+            fine += (20 * np.log10(np.maximum(np.sqrt((blocks ** 2).mean(axis=1)), 1e-5))).tolist()
+        per_hop = HOP / talk.STEP
+        for i in range(int(a / HOP), min(n, int(math.ceil(b / HOP)))):
+            seg = probs[int(i * per_hop):int((i + 1) * per_hop)]
+            speech[i] = sum(seg) / len(seg) if seg else 0.0
+    feats = read_part(path, a, b - a, cancel, lambda s: None)
+    cuts = [t for t, _k in part_cuts(feats)]
+    mraw = motion_of(feats, n, a)
+    inside = [v for v in mraw if v]
+    lo_m, hi_m = _pct(inside, 0.5), _pct(inside, 0.95)
+    motion = [max(0.0, min(1.5, (v - lo_m) / max(1e-6, hi_m - lo_m))) if v else 0.0 for v in mraw]
+    i0, i1 = int(a / HOP), max(int(a / HOP) + 1, int(b / HOP))
+    part_db = db[i0:i1]
+    lo, hi = _pct(part_db, 0.5), _pct(part_db, 0.95)
+    loud = [max(0.0, min(1.5, (v - lo) / max(1e-6, hi - lo))) for v in db]
+    j = Judged(speech, loud, motion, probs)
+    arrs = {"talk": j.speech, "loud": j.loud, "motion": j.motion, "score": j.score, "mraw": mraw, "db": db}
+    movie, parts = state.auto._origin(file_id)
+    lines, _how = words_mod.get_lines(path, a, b, movie=movie, parts=parts, cache_dir=state.auto.folder / "cache",
+                                      fingerprint=state.fingerprint)
+    mr = [v for v in mraw[i0:i1] if v]
+    return story.read_clip((a, b), cuts, probs, talk.STEP, fine, lambda name, x, y: j.mean(arrs[name], x, y), feats,
+                           _pct(fine[int(a / 0.05):], 0.8) if fine else 0.0, max(story.STILL, _pct(mr, 0.1)) if mr else story.STILL,
+                           _pct(part_db, 0.3) if part_db else -200.0, lines=lines)
+
+
 # ------------------------------------------------------------------------------------------------ recognising the movie
 def names_to_try(d: Dict[str, Any]) -> List[Tuple[str, Optional[int]]]:
     """Every name the movie may have: what you typed, the movie a made clip came from, the files' names."""
@@ -939,6 +988,11 @@ class Runs:
                 raise EditForgeError("Stopped.", "")
             x = q["item"]
             movie, parts = self._origin(x["file"]) if cfg["mode"] == "clips" else (None, None)
+            if cfg["mode"] == "clips" and movie is None:
+                movie, parts, found = self._find_in_movies(x, d, cancel)
+                if found:
+                    hows["found"] = hows.get("found", 0) + 1
+                    q["found"] = found
             q["lines"], how = words_mod.get_lines(x["path"], q["start"], q["end"], movie=movie, parts=parts,
                                                  cache_dir=self.folder / "cache", whisper=_whisper(cancel),
                                                  fingerprint=st.fingerprint)
@@ -946,10 +1000,12 @@ class Runs:
             nlines += len(q["lines"])
             tick(n / len(picks))
         src_note = {"subtitles": "from the movie's subtitles", "subtitle file": "from a subtitle file",
-                    "speech to text": "by speech to text", "none": ""}
+                    "speech to text": "by speech to text", "none": "", "found": ""}
+        located = [q["found"] for q in picks if q.get("found")]
         where = ", ".join(src_note[h] for h in hows if src_note.get(h))
         self._step(rid, "words", state="done", progress=1.0,
                    note=(f"{nlines} lines read {where}." if nlines else "No words found (no subtitles, no speech to text): judged by the sound.")
+                        + (f" Found in {located[0]}." if located else "")
                         + (f" Story names: {', '.join(names[:4])}." if names else ""))
 
         # 5. who is on screen: people and close-ups (emotion, Murch's first rule)
@@ -1147,6 +1203,101 @@ class Runs:
         if left < lmin:
             return f"About {m(each)} worth keeping per short; after Odd / Even and every 4th second only about {m(left)}: the best removed seconds come back."
         return f"About {m(each)} worth keeping per short; about {m(left)} after the cuts: inside the range."
+
+    def _fp_index(self, path: str, cancel: Optional[threading.Event] = None) -> Any:
+        from .analysis import fingerprint
+        return fingerprint.Index.build(path, self.folder / "cache" / f"fp-{self.state.fingerprint(path)}.npz", cancel)
+
+    def _find_in_movies(self, x: Dict[str, Any], d: Dict[str, Any], cancel: threading.Event) -> Tuple[Optional[str], Optional[List[Tuple[float, float]]], str]:
+        """A clip from your computer: is it from a movie the app has (a Clips project's movie)? Its sound says where.
+        Only movies whose title matches (or, when there are few, all of them) are looked at; each is fingerprinted once."""
+        from .analysis import fingerprint, movietype
+        st = self.state
+        want = movietype.parse_title(str(d.get("name") or ""))[0].lower()
+        cands = []
+        for cs in st.all_clipsets():
+            try:
+                path = st.resolve_input(str(cs.get("source") or ""))
+            except Exception:  # noqa: BLE001 - its movie is gone
+                continue
+            if path and Path(path).is_file() and path not in cands:
+                cands.append(path)
+        named = [p for p in cands if want and movietype.parse_title(Path(p).stem)[0].lower() == want]
+        for path in (named or (cands if len(cands) <= 3 else []))[:3]:
+            if cancel.is_set():
+                break
+            try:
+                idx = self._fp_index(path, cancel)
+                parts = fingerprint.locate(idx, x["path"], window=2.0, hop=1.0, cancel=cancel)
+            except Exception:  # noqa: BLE001
+                continue
+            got = sum(b - a for a, b, _ in parts)
+            if parts and got >= 0.6 * x["info"].duration:
+                spans = fingerprint.where(parts)
+                m = lambda t: f"{int(t // 3600)}:{int(t % 3600 // 60):02d}:{int(t % 60):02d}"
+                return path, spans, f"{Path(path).name} at {m(spans[0][0])}"
+        return None, None, ""
+
+    def compare(self, rid: str, edit: str) -> Dict[str, Any]:
+        """Your own edit of the same clip or movie, against each version the run made: how alike, and what differs.
+        Works in the background; the result shows on the run."""
+        d = self.load(rid)
+        if d.get("state") != "done":
+            raise EditForgeError("Compare when the automation is ready.", "")
+        st = self.state
+        path = st.resolve_input(edit)
+        self._update(rid, compare={"state": "working", "file": Path(path).name, "progress": 0.0})
+        threading.Thread(target=self._compare, args=(rid, path), name="editforge-compare", daemon=True).start()
+        return self.load(rid)
+
+    def _compare(self, rid: str, edit_path: str) -> None:
+        from .analysis import fingerprint, story
+        st = self.state
+        d = self.load(rid)
+        name = Path(edit_path).name
+        try:
+            results = []
+            sources: Dict[str, List[Dict[str, Any]]] = {}
+            for s_ in d.get("shorts") or []:
+                sources.setdefault(str(s_.get("file") or d.get("source")), []).append(s_)
+            best_cover, n = 0.0, 0
+            for file_id, shorts in sources.items():
+                src = st.resolve_input(file_id)
+                idx = self._fp_index(src)
+                parts = fingerprint.locate(idx, edit_path, window=1.0, hop=0.5)
+                spans = story.norm(fingerprint.where(parts))
+                for s_ in shorts:
+                    his = story.inter(spans, [(s_["start"], s_["end"])])
+                    if story.total(his) < 1.0:
+                        continue
+                    for vid in s_.get("versions") or []:
+                        try:
+                            proj = st.load_project(vid)
+                        except EditForgeError:
+                            continue
+                        mine = story.norm([(p["start"], p["end"]) for p in proj.get("pieces") or [] if not p.get("off")])
+                        same = story.total(story.inter(his, mine))
+                        hl, ml = story.total(his), story.total(mine)
+                        dice = 2 * same / max(1e-6, hl + ml)
+                        his_cuts = [b for a, b in his[:-1]]
+                        my_edges = [e for sp in mine for e in sp]
+                        hit = sum(1 for c in his_cuts if any(abs(c - e) <= 0.3 for e in my_edges))
+                        missing = sorted(story.sub(his, mine), key=lambda x: x[0] - x[1])[:3]
+                        extra = sorted(story.sub(mine, his), key=lambda x: x[0] - x[1])[:3]
+                        results.append({"version": vid, "name": proj.get("name"), "alike": round(dice * 100),
+                                        "cuts": round(100 * hit / len(his_cuts)) if his_cuts else None,
+                                        "yours": round(hl, 1), "mine": round(ml, 1),
+                                        "missing": [[round(a, 2), round(b, 2)] for a, b in missing if b - a >= 0.3],
+                                        "extra": [[round(a, 2), round(b, 2)] for a, b in extra if b - a >= 0.3]})
+                    best_cover = max(best_cover, story.total(his))
+                n += 1
+                self._update(rid, compare={"state": "working", "file": name, "progress": round(n / max(1, len(sources)), 3)})
+            if not results:
+                self._update(rid, compare={"state": "failed", "file": name, "error": "Your edit is not from this clip or movie (its sound does not match)."})
+                return
+            self._update(rid, compare={"state": "done", "file": name, "results": sorted(results, key=lambda r: -r["alike"]), "when": time.time()})
+        except Exception as exc:  # noqa: BLE001 - shown, never hidden
+            self._update(rid, compare={"state": "failed", "file": name, "error": "Could not compare: " + str(exc)[:200]})
 
     def _origin(self, file_id: str) -> Tuple[Optional[str], Optional[List[Tuple[float, float]]]]:
         """A clip made in the app: the movie it was cut from and where (its parts). Else (None, None)."""

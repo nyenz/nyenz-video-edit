@@ -2439,6 +2439,16 @@ class Handler(BaseHTTPRequestHandler):
                         except OSError:
                             continue
                 self._json({"stopped": bool(done)})
+            elif path == "/api/improve":
+                data = self._read_json()
+                if data is None:
+                    return
+                self._json(self._improve(data))
+            elif re.fullmatch(r"/api/auto/[0-9a-f]{12}/compare", path):
+                data = self._read_json()
+                if data is None:
+                    return
+                self._json({"run": self.state.auto.compare(path.split("/")[3], str(data.get("edit") or ""))})
             elif re.fullmatch(r"/api/auto/[0-9a-f]{12}/choose", path):
                 data = self._read_json()
                 if data is None:
@@ -2880,6 +2890,46 @@ class Handler(BaseHTTPRequestHandler):
             raise EditForgeError("That file has no sound, so there is no beat to find.", "Choose a music file.")
         beats = Analyzer(info).beats()
         return {"tempo": beats.tempo, "beats": beats.beats, "duration": info.duration, "notes": beats.notes}
+
+    def _improve(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        """Improve on selected sections (Edit page): the part around them is looked at and listened to, then one rule
+        (sense, words, smooth, tighten, breathe, fit) is used. Returns the new sections for that stretch; the page
+        puts them in (so Ctrl+Z undoes it)."""
+        from .. import automation
+        from ..analysis import story
+        how = str(data.get("how") or "")
+        if how not in story.IMPROVE:
+            raise EditForgeError("Unknown way to improve.", "")
+        sel = data.get("sel") if isinstance(data.get("sel"), list) else []
+        spans = []
+        for x in sel[:400]:
+            try:
+                a, b, off = float(x[0]), float(x[1]), bool(x[2])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if b > a:
+                spans.append((a, b, off))
+        if not spans:
+            raise EditForgeError("Select the sections to improve first.", "")
+        try:
+            lo, hi = float(data.get("lo")), float(data.get("hi"))
+        except (TypeError, ValueError):
+            lo, hi = min(a for a, _, _ in spans) - 6, max(b for _, b, _ in spans) + 6
+        a0, b0 = max(0.0, min(lo, min(a for a, _, _ in spans) - 1)), max(hi, max(b for _, b, _ in spans) + 1)
+        if b0 - a0 > 900:
+            raise EditForgeError("That is too much at once (over 15 minutes).", "Select fewer sections.")
+        seconds = None
+        if how == "fit":
+            try:
+                seconds = max(1.0, min(600.0, float(data.get("seconds"))))
+            except (TypeError, ValueError):
+                raise EditForgeError("How many seconds should it be?", "")
+        r = automation.read_range(self.state, str(data.get("input") or ""), a0, b0)
+        kept = [(a, b) for a, b, off in spans if not off]
+        removed = [(a, b) for a, b, off in spans if off]
+        k, rem, msg = story.improve(r, kept, removed, how, (max(0.0, lo), hi), seconds)
+        pieces = story.to_pieces(k, rem, r.cuts)
+        return {"pieces": pieces, "note": msg, "before": round(sum(b - a for a, b in kept), 2), "after": round(story.total(k), 2)}
 
     def _sentences(self, data: Dict[str, Any]) -> Dict[str, Any]:
         """Finish the sentences: for each section (source start, end), where talking that goes on at its end stops (and,

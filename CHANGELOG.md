@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.45.0 — Find a clip in its movie by its sound, Compare with my edit, Improve on selected sections
+(1.44.0, below, comes in this update too.)
+* **Where a clip is in its movie, by its sound:** the landmark fingerprint (the way Shazam finds a song, A. Wang 2003),
+  written into the app. A clip from your computer that is cut from a movie you have in Clips is found in it, so that
+  movie's subtitles are used for the clip. Each movie is fingerprinted once (kept for next time).
+* **Compare with my edit** (on a finished automation): choose your own edit of the same clip or movie. Its sound shows
+  which parts you kept; each version shows how alike it is (%), how many of your cuts it matched, and what you kept that
+  it left out (and the other way round), with Open. This is how each new version of Automation can be measured
+  against your own edits.
+* **Improve** (Edit page, right-click on selected sections): **Make it make sense** (whole sentences and answers, hits
+  with their run-up, no dead shots, no flashes), **Finish the words**, **Smooth it** (cuts on the shot changes, no
+  flashes or glitches), **Tighten** (pauses and dead time out, every word stays), **Let it breathe** (reactions get a
+  moment more), **Fit to…** (a number of seconds, with whole pieces only). Only the part around the selection is looked
+  at; what is taken out stays as switched-off sections; Ctrl+Z undoes it.
+
 ## 1.44.0 — Automation reads what is said, sees who is on screen, asks you when unsure, and makes sense three times
 Built on research: Walter Murch's Rule of Six (emotion 51 %, story 23 %, rhythm 10 %), highlight-detection studies
 (loudness helps but is not enough; faces and sudden sound after quiet matter) and Shorts retention (most viewers who

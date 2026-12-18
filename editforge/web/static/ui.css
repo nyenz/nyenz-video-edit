@@ -1292,3 +1292,13 @@ svg.vline .vl-dot:hover { r: 6; fill: var(--amber); }
 .auto-rev b { font-size: 12.5px; }
 .auto-rev small { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .auto-rev small.q { color: var(--ink-2); font-style: italic; }
+.auto-compare { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: var(--r-m); background: var(--sunk); border: 1px solid var(--line-soft); }
+.auto-compare.bad { border-color: rgba(242, 85, 90, .45); }
+.auto-compare > .t { display: flex; flex-direction: column; }
+.auto-compare b { font-size: 13px; }
+.auto-compare small { color: var(--muted); font-size: 12px; }
+.auto-cmp-row { display: flex; align-items: center; gap: 10px; padding: 6px 8px; border-radius: var(--r-s); background: var(--panel); }
+.auto-cmp-row .t { display: flex; flex-direction: column; flex: 1; min-width: 0; }
+.auto-cmp-pct { min-width: 48px; text-align: center; font-weight: 700; font-size: 14px; color: var(--accent); }
+.auto-cmp-pct.good { color: var(--green); }
+.auto-cmp-pct.low { color: #f3c67a; }
