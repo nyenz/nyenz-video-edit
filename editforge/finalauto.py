@@ -1,0 +1,771 @@
+"""Automation, Final: an approved Edit version made into a finished short, by itself. Nothing is fully rendered until you
+approve the quick preview.
+
+The picture first (seven stages), then the words, then the sound:
+    1 Load            the approved version (its sections in the movie)
+    2 Picture check   black frames and flashes at the cuts trimmed; black bars (widescreen) found; dark shots lifted
+    3 Find who        people and things in every section (the person finder already in the app)
+    4 Tracking        the 9:16 window follows the subject like a camera operator: calm, a fresh start at every cut
+    5 Framing         makes sense: two people talking who do not fit are shown wider; nothing to follow: the middle
+    6 Across cuts     makes sense: within a scene the window does not jump a little at a cut (the eye stays put)
+    7 Layout          your style: 9:16, blurred background, the sharp strip (its height, place, soft edge), never more zoom
+                      than needed (and the black bars kept out of the strip)
+    8 Look            brightness and colour evened out from shot to shot
+    9 Captions        the words said (the movie's subtitles, a subtitle file, or speech to text), small and clean
+   10 Sound           split into voices / music / effects; voices cleaned; your levels (the movie's own music very low)
+   11 Your song       the part you chose (or the best part for the length); repeated with a crossfade on the beat when it
+                      is shorter than the video, so it sounds like one song going on; it ends with a fade
+   12 Beats           cuts moved onto the song's beats where it is safe (never in the middle of a word)
+   13 Mix             your levels; loudness for YouTube (-14 LUFS)
+   14 Viewer check    what a viewer would notice
+   15 Preview         a quick, small render to watch. Approve: the full render.
+Every level, speed and size comes from your defaults (Final defaults, with presets), which you can change at any time.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import math
+import re
+import subprocess
+import threading
+import time
+import traceback
+import uuid
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+from . import project as project_mod
+from .core.errors import EditForgeError
+
+# ------------------------------------------------------------------------------------------------ your defaults
+DEFAULTS: Dict[str, Any] = {
+    # the layout of the short (measured from your Riddick short: a sharp strip 60 % of the height, in the middle)
+    "strip": 0.60, "strip_y": 0.50, "feather": 8.0, "blur": 50.0,
+    # tracking: who to follow, how it moves, space in front of a moving subject
+    "track": True, "follow_who": "auto", "follow_feel": "steady", "follow_room": True,
+    # sound levels (1.0 = as it is): voices, effects, the movie's own music (very low), your song
+    "voices": 1.0, "effects": 0.9, "movie_music": 0.12, "song": 0.35,
+    "split": True, "noise": "light", "voice_boost": True,
+    # the song: fade in and out (seconds), the crossfade when it repeats (seconds), lower it while people talk
+    "song_fade_in": 1.0, "song_fade_out": 2.0, "crossfade": 3.0, "duck": False, "duck_level": 0.5,
+    # cuts on the song's beat: how far a cut may move (seconds)
+    "beats": True, "beat_reach": 0.25,
+    # captions: small and clean, under the strip
+    "captions": True, "caption_style": "plain", "caption_size": "small", "caption_height": 9.0,
+    # look: lift dark shots, even out brightness from shot to shot
+    "lift_dark": True, "even_look": True,
+}
+LIMITS: Dict[str, Tuple[float, float]] = {
+    "strip": (0.2, 1.0), "strip_y": (0.2, 0.8), "feather": (0.0, 60.0), "blur": (0.0, 100.0),
+    "voices": (0.0, 3.0), "effects": (0.0, 3.0), "movie_music": (0.0, 3.0), "song": (0.0, 3.0),
+    "song_fade_in": (0.0, 10.0), "song_fade_out": (0.0, 10.0), "crossfade": (0.5, 10.0), "duck_level": (0.0, 1.0),
+    "beat_reach": (0.05, 0.5), "caption_height": (0.0, 90.0),
+}
+CHOICES: Dict[str, Tuple[str, ...]] = {
+    "follow_who": project_mod.FOLLOW_WHO, "follow_feel": project_mod.FOLLOW_FEELS, "noise": tuple(project_mod.NOISE_LEVELS),
+    "caption_style": project_mod.CAPTION_STYLES, "caption_size": tuple(project_mod.CAPTION_SIZES),
+}
+
+
+def clean_defaults(raw: Any) -> Dict[str, Any]:
+    raw = raw if isinstance(raw, dict) else {}
+    out = dict(DEFAULTS)
+    for k, v in DEFAULTS.items():
+        if k not in raw:
+            continue
+        if isinstance(v, bool):
+            out[k] = bool(raw[k])
+        elif k in LIMITS:
+            lo, hi = LIMITS[k]
+            try:
+                x = float(raw[k])
+                if math.isfinite(x):
+                    out[k] = round(max(lo, min(hi, x)), 3)
+            except (TypeError, ValueError):
+                pass
+        elif k in CHOICES and raw[k] in CHOICES[k]:
+            out[k] = raw[k]
+    return out
+
+
+class Defaults:
+    """Your Final defaults, as named presets; one is in use. Kept in <home>/automation/final-defaults.json."""
+
+    def __init__(self, folder: Path):
+        self.file = folder / "final-defaults.json"
+        self._lock = threading.Lock()
+
+    def load(self) -> Dict[str, Any]:
+        try:
+            d = json.loads(self.file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            d = {}
+        presets = d.get("presets") if isinstance(d.get("presets"), dict) else {}
+        presets = {str(k)[:40]: clean_defaults(v) for k, v in list(presets.items())[:20] if str(k).strip()}
+        if not presets:
+            presets = {"My style": dict(DEFAULTS)}
+        cur = d.get("current") if d.get("current") in presets else next(iter(presets))
+        return {"current": cur, "presets": presets, "factory": dict(DEFAULTS)}
+
+    def save(self, raw: Any) -> Dict[str, Any]:
+        from .core.cache import atomic_write_json
+        raw = raw if isinstance(raw, dict) else {}
+        presets = raw.get("presets") if isinstance(raw.get("presets"), dict) else {}
+        presets = {" ".join(str(k).split())[:40]: clean_defaults(v) for k, v in list(presets.items())[:20] if str(k).strip()}
+        if not presets:
+            raise EditForgeError("There must be at least one preset.", "")
+        cur = raw.get("current") if raw.get("current") in presets else next(iter(presets))
+        with self._lock:
+            atomic_write_json(self.file, {"current": cur, "presets": presets})
+        return self.load()
+
+    def current(self) -> Dict[str, Any]:
+        d = self.load()
+        return dict(d["presets"][d["current"]], preset=d["current"])
+
+
+# ------------------------------------------------------------------------------------------------ your style from a sample
+def style_from(path: str) -> Dict[str, Any]:
+    """Copy my style: the sharp strip (height, place, how soft its edges are) measured in one of your finished 9:16 shorts.
+    The sharp rows are where the picture has fine detail (the blurred background has none)."""
+    import numpy as np
+    from .core.ffmpeg import get_tools
+    from .core.media import probe_media
+    info = probe_media(path)
+    if info.width >= info.height:
+        raise EditForgeError("That video is not tall (9:16).", "Choose one of your finished shorts.")
+    W, H = 360, 640
+    rows = []
+    for k in range(7):
+        t = info.duration * (k + 0.5) / 7
+        raw = subprocess.run([get_tools().ffmpeg, "-v", "error", "-ss", f"{t:.2f}", "-i", path, "-frames:v", "1", "-vf",
+                              f"scale={W}:{H}", "-f", "rawvideo", "-pix_fmt", "gray", "-"], capture_output=True, timeout=60).stdout
+        if len(raw) < W * H:
+            continue
+        g = np.frombuffer(raw[:W * H], np.uint8).reshape(H, W).astype(np.float32)
+        lap = np.abs(g[2:, 1:-1] + g[:-2, 1:-1] + g[1:-1, 2:] + g[1:-1, :-2] - 4 * g[1:-1, 1:-1])
+        rows.append(lap.mean(axis=1))
+    if not rows:
+        raise EditForgeError("That video could not be read.", "")
+    r = np.convolve(np.mean(rows, axis=0), np.ones(7) / 7, "same")
+    lo, hi = np.percentile(r, 10), np.percentile(r, 90)
+    if hi < lo * 1.5:
+        raise EditForgeError("No sharp strip was found in that video.", "Choose a short made with a blurred background.")
+    sharp = np.where(r > (lo + hi) / 2)[0]
+    a, b = int(sharp.min()), int(sharp.max())
+    strip = (b - a) / (H - 2)
+    edge_rows = int(np.sum((r[max(0, a - 20):a] > lo + 0.2 * (hi - lo)))) + int(np.sum((r[b:b + 20] > lo + 0.2 * (hi - lo))))
+    return {"strip": round(max(0.2, min(1.0, strip)), 3), "strip_y": round((a + b) / 2 / (H - 2), 3),
+            "feather": round(max(0.0, min(40.0, edge_rows / 2 / H * 100 * 4)), 1)}
+
+
+# ------------------------------------------------------------------------------------------------ the song
+def song_info(path: str, length: Optional[float] = None) -> Dict[str, Any]:
+    """Tempo, beats, bars, how loud it is beat by beat, and the best part for a video of ``length`` seconds."""
+    import numpy as np
+    from .analysis.manager import Analyzer
+    from .analysis import talk
+    from .core.media import probe_media
+    info = probe_media(path)
+    if not info.has_audio:
+        raise EditForgeError("That file has no sound.", "Choose a song.")
+    b = Analyzer(info).beats()
+    beats = [float(x) for x in (b.beats or [])]
+    wav = talk.read_audio(path, 0.0, info.duration)
+    sr = talk.SR
+    hop = 0.5
+    per = int(sr * hop)
+    energy = []
+    for k in range(int(len(wav) / per) + 1):
+        part = wav[k * per:(k + 1) * per]
+        energy.append(round(float(20 * np.log10(max(1e-5, float(np.sqrt(np.mean(part.astype(np.float64) ** 2))) if len(part) else 1e-5))), 2))
+    bars: List[float] = []
+    if len(beats) >= 8:                                  # the bar starts: of the 4 ways to count, the one whose beats are loudest
+        def loud_at(t: float) -> float:
+            i = int(t / hop)
+            return energy[i] if 0 <= i < len(energy) else -90.0
+        phase = max(range(4), key=lambda p: sum(loud_at(t) for t in beats[p::4]))
+        bars = beats[phase::4]
+    out = {"duration": round(info.duration, 3), "tempo": round(float(b.tempo or 0), 1), "beats": [round(x, 3) for x in beats],
+           "bars": [round(x, 3) for x in bars], "energy": energy, "hop": hop}
+    if length:
+        out["suggest"] = best_part(out, float(length))
+    return out
+
+
+def best_part(song: Dict[str, Any], length: float) -> List[float]:
+    """The loudest stretch of ``length`` seconds that starts on a bar (the whole song when it is shorter)."""
+    dur = float(song["duration"])
+    if dur <= length + 0.5:
+        return [0.0, round(dur, 3)]
+    e, hop = song["energy"], float(song["hop"])
+    starts = [t for t in (song.get("bars") or []) if t + length <= dur] or [i * hop for i in range(int((dur - length) / hop) + 1)]
+    def mean(a: float, b: float) -> float:
+        part = e[int(a / hop):int(b / hop)]
+        return sum(part) / len(part) if part else -90.0
+    a = max(starts, key=lambda t: mean(t, t + length) - (0.5 if t < 2 else 0))
+    return [round(a, 3), round(a + length, 3)]
+
+
+def snap_part(song: Dict[str, Any], a: float, b: float) -> Tuple[float, float]:
+    """A chosen part moved onto the bars nearby (so its repeats join on the beat)."""
+    bars = song.get("bars") or song.get("beats") or []
+    if not bars:
+        return a, b
+    na = min(bars, key=lambda t: abs(t - a)) if any(abs(t - a) <= 1.0 for t in bars) else a
+    nb = min(bars, key=lambda t: abs(t - b)) if any(abs(t - b) <= 1.0 for t in bars) else b
+    return (na, nb) if nb - na >= 2.0 else (a, b)
+
+
+def song_layers(file_id: str, a: float, b: float, total: float, d: Dict[str, Any], song: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], List[float], str]:
+    """The song as Final music layers: the part a..b plays from the start of the video; when it is shorter than the video it
+    repeats: each copy fades in on its own layer while the one before fades out (on the beat), like one song going on.
+    Returns (layers, the song's beats in the video's time, what was done)."""
+    part = b - a
+    vol = float(d["song"])
+    duck = {"on": True, "by": {"voices": float(d["duck_level"])}} if d["duck"] else None
+    beats = [x for x in (song.get("beats") or []) if a <= x < b]
+    if part >= total - 0.05:
+        layer = {"file": file_id, "volume": vol, "mute": False, "solo": False, "start": round(a, 3),
+                 "fade_in": d["song_fade_in"], "fade_out": d["song_fade_out"]}
+        if duck:
+            layer["duck"] = duck
+        return [layer], [x - a for x in beats if x - a <= total], "plays once"
+    beat = 60.0 / song["tempo"] if song.get("tempo") else 0.5
+    x = min(float(d["crossfade"]), part / 3)
+    x = max(beat, round(x / beat) * beat) if beat > 0 else x   # a whole number of beats
+    step = part - x
+    copies = []
+    t = 0.0
+    while t < total - 0.05:
+        copies.append(t)
+        t += step
+    grid: List[float] = []
+    layers = []
+    for lane in (0, 1):
+        own = [(k, t0) for k, t0 in enumerate(copies) if k % 2 == lane]
+        if not own:
+            continue
+        parts, vline = [], []
+        at = 0.0
+        for k, t0 in own:
+            t1 = min(total, t0 + part)
+            if t0 > at + 0.01:
+                parts.append({"end": round(t0, 3), "volume": 1.0, "mute": True})
+            parts.append({"end": round(t1, 3) if t1 < total - 0.01 else None, "volume": 1.0, "mute": False, "from": round(a, 3)})
+            if k > 0:
+                vline += [[round(t0, 3), 0.0], [round(t0 + x, 3), 1.0]]
+            else:
+                vline += [[0.0, 1.0]]
+            if k < len(copies) - 1 and t1 < total - 0.01:
+                vline += [[round(t1 - x, 3), 1.0], [round(t1, 3), 0.0]]
+            at = t1
+        if parts and parts[-1]["end"] is not None:
+            parts.append({"end": None, "volume": 1.0, "mute": True})
+        layer = {"file": file_id, "volume": vol, "mute": False, "solo": False, "start": round(a, 3), "parts": parts,
+                 "vline": vline, "fade_in": d["song_fade_in"] if lane == 0 else 0.0, "fade_out": d["song_fade_out"]}
+        if duck:
+            layer["duck"] = duck
+        layers.append(layer)
+    for k, t0 in enumerate(copies):                        # the beats heard: each copy's own beats until the next one is in
+        end = copies[k + 1] + x / 2 if k + 1 < len(copies) else total
+        grid += [t0 + (bt - a) for bt in beats if t0 + (bt - a) < end and (k == 0 or bt - a >= x / 2)]
+    return layers, sorted(grid), f"repeats {len(copies)} times with a {round(x, 1)} s crossfade on the beat"
+
+
+# ------------------------------------------------------------------------------------------------ helpers
+RAT = {"9:16": 9 / 16}
+
+
+def share(width: int, height: int, scale: float) -> float:
+    """How wide the picture is on the 9:16 canvas (1 = exactly the canvas width) at this scale."""
+    va, ca = width / max(1, height), RAT["9:16"]
+    fit_w = 1.0 if va >= ca else va / ca
+    return fit_w * scale
+
+
+def fit_height(width: int, height: int) -> float:
+    """The picture's height share of the canvas at scale 1."""
+    va, ca = width / max(1, height), RAT["9:16"]
+    return ca / va if va >= ca else 1.0
+
+
+def letterbox(path: str, a: float, b: float) -> float:
+    """How much of the picture's height is real picture (1.0: no black bars), from ffmpeg's crop detector on a few frames."""
+    from .core.ffmpeg import get_tools
+    from .core.media import probe_media
+    info = probe_media(path)
+    hs = []
+    for k in range(5):
+        t = a + (b - a) * (k + 0.5) / 5
+        out = subprocess.run([get_tools().ffmpeg, "-v", "info", "-ss", f"{t:.2f}", "-i", path, "-frames:v", "4", "-vf", "cropdetect=24:2:0",
+                              "-f", "null", "-"], capture_output=True, text=True, timeout=120).stderr
+        m = re.findall(r"crop=(\d+):(\d+):(\d+):(\d+)", out)
+        if m:
+            hs.append(int(m[-1][1]))
+    if not hs or not info.height:
+        return 1.0
+    return max(0.3, min(1.0, max(hs) / info.height))
+
+
+def to_srt(lines: Sequence[Any]) -> str:
+    def ts(t: float) -> str:
+        t = max(0.0, t)
+        return f"{int(t // 3600):02d}:{int(t % 3600 // 60):02d}:{int(t % 60):02d},{int(round((t % 1) * 1000)) % 1000:03d}"
+    out = []
+    for i, l in enumerate(lines, 1):
+        if l.end > l.start:
+            out.append(f"{i}\n{ts(l.start)} --> {ts(l.end)}\n{l.text}\n")
+    return "\n".join(out)
+
+
+STEPS = (("load", "Load the approved version", 0.01), ("picture", "Picture check", 0.08), ("subjects", "Find who to follow", 0.25),
+         ("track", "Tracking", 0.02), ("framing", "Make sense: framing", 0.02), ("cuts", "Make sense: across cuts", 0.01),
+         ("layout", "Layout", 0.01), ("look", "Look", 0.01), ("captions", "Captions", 0.08), ("sound", "Sound", 0.2),
+         ("song", "Your song", 0.05), ("beats", "Cuts on the beat", 0.02), ("mix", "Mix and loudness", 0.01),
+         ("check", "Viewer check", 0.01), ("preview", "Quick preview", 0.22))
+
+
+# ------------------------------------------------------------------------------------------------ the work
+class FinalMaker:
+    """Runs Automation Final for one approved version. Its state lives in the Automation run (run['finals'][version])."""
+
+    def __init__(self, runs: Any, render: Callable[[str, bool], str]):
+        self.runs = runs
+        self.state = runs.state
+        self.render = render
+        self.defaults = Defaults(runs.folder)
+        self._lock = threading.Lock()
+        self._cancel: Dict[str, threading.Event] = {}
+
+    # -- the record (inside the run)
+    def _get(self, rid: str, vid: str) -> Dict[str, Any]:
+        return dict((self.runs.load(rid).get("finals") or {}).get(vid) or {})
+
+    def _put(self, rid: str, vid: str, **fields: Any) -> Dict[str, Any]:
+        with self.runs._file_lock:
+            d = self.runs.load(rid)
+            fin = dict(d.get("finals") or {})
+            rec = dict(fin.get(vid) or {})
+            rec.update(fields)
+            fin[vid] = rec
+            d["finals"] = fin
+            self.runs._write(d, must=fields.get("_must", True))
+            return rec
+
+    def _step(self, rid: str, vid: str, key: str, **fields: Any) -> None:
+        with self.runs._file_lock:
+            rec = self._get(rid, vid)
+            for s in rec.get("steps") or []:
+                if s["key"] == key:
+                    s.update(fields)
+            self._put(rid, vid, steps=rec.get("steps") or [], _must="state" in fields)
+
+    def _tick(self, rid: str, vid: str, key: str) -> Callable[[float], None]:
+        last = [0.0]
+
+        def tick(f: float) -> None:
+            now = time.time()
+            if now - last[0] >= 0.5 or f >= 1:
+                last[0] = now
+                self._step(rid, vid, key, progress=round(max(0.0, min(1.0, f)), 4))
+        return tick
+
+    # -- actions
+    def start(self, rid: str, vid: str, song: Optional[str] = None, part: Optional[Sequence[float]] = None) -> Dict[str, Any]:
+        d = self.runs.load(rid)
+        if not any(vid in (s.get("versions") or []) for s in d.get("shorts") or []):
+            raise EditForgeError("That version is not part of this automation.", "")
+        cur = self._get(rid, vid)
+        if cur.get("state") in ("running", "rendering"):
+            raise EditForgeError("This one is already being made.", "Wait for it, or press Stop.")
+        if song:
+            self.state.resolve_input(song)
+        dflt = self.defaults.current()
+        rec = {"state": "running", "song": song or "", "part": list(part)[:2] if part else None, "defaults": dflt, "error": "",
+               "started": time.time(), "steps": [{"key": k, "name": n, "weight": w, "state": "waiting", "progress": 0.0, "note": ""} for k, n, w in STEPS],
+               "project": cur.get("project") or "", "preview": "", "render": "", "checks": []}
+        self._put(rid, vid, **rec)
+        ev = threading.Event()
+        self._cancel[rid + vid] = ev
+        threading.Thread(target=self._run, args=(rid, vid, ev), name="editforge-final", daemon=True).start()
+        return self._get(rid, vid)
+
+    def stop(self, rid: str, vid: str) -> Dict[str, Any]:
+        ev = self._cancel.get(rid + vid)
+        if ev:
+            ev.set()
+        rec = self._get(rid, vid)
+        if rec.get("state") == "running":
+            rec = self._put(rid, vid, state="stopped", error="Stopped by you.")
+        return rec
+
+    def approve(self, rid: str, vid: str) -> Dict[str, Any]:
+        """The full render of the Final project (as it is now: with any change you made by hand)."""
+        rec = self._get(rid, vid)
+        if rec.get("state") not in ("ready", "rendered") or not rec.get("project"):
+            raise EditForgeError("It is not ready to render yet.", "")
+        jid = self.render(rec["project"], False)
+        return self._put(rid, vid, state="rendered", render=jid, approved=time.time())
+
+    def progress(self, rec: Dict[str, Any]) -> Tuple[float, Optional[float]]:
+        steps = rec.get("steps") or []
+        tot = sum(float(s.get("weight") or 0.05) for s in steps) or 1.0
+        done = sum(float(s.get("weight") or 0.05) * (1.0 if s.get("state") == "done" else float(s.get("progress") or 0) if s.get("state") == "running" else 0.0)
+                   for s in steps)
+        f = done / tot
+        if rec.get("state") != "running" or not rec.get("started"):
+            return f, None
+        spent = time.time() - float(rec["started"])
+        return f, (None if f < 0.03 or spent < 4 else max(0.0, spent * (1 - f) / f))
+
+    def _run(self, rid: str, vid: str, cancel: threading.Event) -> None:
+        try:
+            self._work(rid, vid, cancel)
+            if not cancel.is_set():
+                self._put(rid, vid, state="ready", ended=time.time())
+        except Exception as exc:  # noqa: BLE001 - shown, never hidden
+            if cancel.is_set():
+                return
+            rec = self._get(rid, vid)
+            cur = next((s["key"] for s in rec.get("steps") or [] if s["state"] == "running"), "load")
+            msg = (exc.message + ((" " + exc.fix) if getattr(exc, "fix", "") else "")) if isinstance(exc, EditForgeError) else "Something went wrong: " + str(exc)[:200]
+            self._step(rid, vid, cur, state="failed", note=msg[:300])
+            self._put(rid, vid, state="failed", error=msg, ended=time.time(),
+                      **({} if isinstance(exc, EditForgeError) else {"trace": traceback.format_exc()[-2000:]}))
+        finally:
+            self._cancel.pop(rid + vid, None)
+
+    def _check(self, cancel: threading.Event) -> None:
+        if cancel.is_set():
+            raise EditForgeError("Stopped.", "")
+
+    def _work(self, rid: str, vid: str, cancel: threading.Event) -> None:
+        import numpy as np
+        from . import automation as A
+        from .analysis import shots, story, talk, words as words_mod, subjects as SU
+        from .core.media import probe_media
+        st = self.state
+        rec = self._get(rid, vid)
+        D = clean_defaults(rec.get("defaults"))
+        run = self.runs.load(rid)
+
+        # 1. load: the approved version, as a Final project (made once; a new run starts it again from the version)
+        self._step(rid, vid, "load", state="running")
+        ver = st.load_project(vid)
+        src = st.resolve_input(ver["source"])
+        info = probe_media(src)
+        if not info.has_video:
+            raise EditForgeError("This version has no picture.", "")
+        proj = project_mod.clean_project(ver, info.duration)
+        pieces = [p for p in proj["pieces"] if not p["off"]]
+        if not pieces:
+            raise EditForgeError("This version has no sections left.", "Open it in Edit.")
+        pid = rec.get("project")
+        if pid:
+            try:
+                st.load_project(pid)
+            except EditForgeError:
+                pid = ""
+        name = f"{ver.get('name') or 'Short'} - Final"[:80]
+        a0, b0 = min(p["start"] for p in pieces), max(p["end"] for p in pieces)
+        self._step(rid, vid, "load", state="done", progress=1.0, note=f"{len(pieces)} sections, {round(sum((p['end'] - p['start']) / p['speed'] for p in pieces), 1)} s.")
+        self._check(cancel)
+
+        # 2. picture check: black / flash frames at the cuts, black bars, dark shots
+        self._step(rid, vid, "picture", state="running")
+        tick = self._tick(rid, vid, "picture")
+        feats = A.read_part(src, a0, b0 - a0, cancel, lambda s: tick(0.8 * s / max(0.1, b0 - a0)))
+        bright = lambda x, y: float(feats.thumbs[feats.at(x):max(feats.at(x) + 1, feats.at(y))].mean()) / 255.0 if feats is not None else 0.5
+        trimmed = 0
+        for p in pieces:                                   # a black or flash frame right at a cut: the cut moves past it
+            for side in ("start", "end"):
+                for _ in range(4):
+                    if p["end"] - p["start"] < 0.6:
+                        break
+                    t = p["start"] if side == "start" else p["end"] - 1 / 12
+                    if bright(t, t + 1 / 12) >= 0.04:
+                        break
+                    if side == "start":
+                        p["start"] = round(p["start"] + 1 / 12, 4)
+                    else:
+                        p["end"] = round(p["end"] - 1 / 12, 4)
+                    trimmed += 1
+        real = letterbox(src, a0, b0)
+        levels = [bright(p["start"], p["end"]) for p in pieces]
+        tick(1.0)
+        dark = sum(1 for v in levels if v < 0.2)
+        self._step(rid, vid, "picture", state="done", progress=1.0,
+                   note=(f"{trimmed} black frame(s) at cuts trimmed. " if trimmed else "No black frames at the cuts. ")
+                        + (f"Black bars: the picture is {round(real * 100)} % of the height (kept out of the strip). " if real < 0.97 else "No black bars. ")
+                        + (f"{dark} dark shot(s)." if dark else ""))
+        self._check(cancel)
+
+        # 3. find who to follow
+        self._step(rid, vid, "subjects", state="running")
+        tick = self._tick(rid, vid, "subjects")
+        samples: Dict[float, Any] = {}
+        if D["track"]:
+            try:
+                if not SU.ready(st.home):
+                    SU.download(st.home, lambda f: tick(0.2 * f))
+                samples = SU.Finder(st.home / "subjects", st.home).find(src, st.fingerprint(src), [(p["start"], p["end"]) for p in pieces],
+                                                                         info.width, info.height, progress=lambda f: tick(0.2 + 0.8 * f), cancel=cancel)
+            except EditForgeError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - no model, no internet: the middle is shown, and said so
+                samples = {}
+                self._step(rid, vid, "subjects", note="The person finder could not run (" + str(exc)[:80] + "): the middle is shown.")
+        found = sum(1 for p in pieces if any(p["start"] - 0.4 <= t <= p["end"] + 0.4 and samples[t] for t in samples))
+        self._step(rid, vid, "subjects", state="done", progress=1.0,
+                   note=(f"Someone or something to follow in {found} of {len(pieces)} sections." if D["track"] else "Tracking is off in your defaults."))
+        self._check(cancel)
+
+        # 4-7. tracking, framing, across cuts, layout
+        fh = fit_height(info.width, info.height)
+        scale = round(max(1.0, D["strip"] / (fh * real)), 4)          # the strip filled (the black bars kept out of it)
+        frame = project_mod.clean_frame({"ratio": "9:16", "bg": "blur", "blur": D["blur"], "scale": scale,
+                                         "mask": {"shape": "strip", "x": 0.5, "y": D["strip_y"], "w": 1.0, "h": D["strip"], "feather": D["feather"]}})
+        shw = share(info.width, info.height, scale)
+        lim = max(0.0, shw - 1)
+        self._step(rid, vid, "track", state="running")
+        tracked = wide = middle = 0
+        paths: List[List[Tuple[float, float]]] = []
+        for p in pieces:
+            path = SU.range_path(samples, p["start"], p["end"], [], D["follow_who"], D["follow_feel"], D["follow_room"]) if samples else []
+            paths.append(path)
+        self._step(rid, vid, "track", state="done", progress=1.0)
+        self._step(rid, vid, "framing", state="running")
+        for p, path in zip(pieces, paths):
+            own_scale = scale
+            # two or more people who do not fit side by side: wider (less zoom), centred between them
+            boxes = [bx for t in samples if p["start"] <= t <= p["end"] for bx in samples[t] if int(bx[4]) == SU.PERSON and (bx[3] - bx[1]) > 0.25]
+            if len(boxes) >= 2:
+                lo_x, hi_x = min(bx[0] for bx in boxes), max(bx[2] for bx in boxes)
+                spread = hi_x - lo_x
+                if spread * 1.1 > 1.0 / shw and spread < 0.95:
+                    want = max(1.0, 1.0 / (spread * 1.1))      # the canvas-width share that fits them
+                    own_scale = round(max(scale * want / shw, scale * 0.6, 1.0 / share(info.width, info.height, 1.0)), 4)
+                    path = [(p["start"], (lo_x + hi_x) / 2), (p["end"], (lo_x + hi_x) / 2)]
+                    wide += 1
+            own_shw = share(info.width, info.height, own_scale)
+            lm = max(0.0, own_shw - 1)
+            place: Dict[str, Any] = {"x": 0.0, "y": 0.0, "scale": own_scale, "rotate": 0.0}
+            if path:
+                pts = [[round(t, 4), round(max(-lm, min(lm, -(cx - 0.5) * own_shw * 2)), 5), 0.0] for t, cx in path]
+                if len(pts) == 1:
+                    pts.append([p["end"], pts[0][1], 0.0])
+                place["track"] = {"path": pts, "found": 1, "axes": "x", "auto": True, "base": 0.0}
+                tracked += 1
+            else:
+                middle += 1
+            p["place"] = place
+        self._step(rid, vid, "framing", state="done", progress=1.0,
+                   note=f"{tracked} sections tracked, {wide} shown wider so two people fit, {middle} with nothing to follow (the middle).")
+        self._step(rid, vid, "cuts", state="running")
+        held = 0
+        for prev, p in zip(pieces, pieces[1:]):            # the same shot going on, or a cut inside one scene: no small jump
+            ta, tb = (prev.get("place") or {}).get("track"), (p.get("place") or {}).get("track")
+            if not ta or not tb:
+                continue
+            same_scene = abs(p["start"] - prev["end"]) < 3.0
+            jump = tb["path"][0][1] - ta["path"][-1][1]
+            if same_scene and 0.0 < abs(jump) < 0.06:
+                tb["path"] = [[q[0], round(q[1] - jump, 5), q[2]] for q in tb["path"]]
+                held += 1
+        self._step(rid, vid, "cuts", state="done", progress=1.0, note=f"The window held still across {held} cut(s) where it would have jumped a little.")
+        self._step(rid, vid, "layout", state="running")
+        crop_px = info.width / max(1e-6, shw)
+        self._step(rid, vid, "layout", state="done", progress=1.0,
+                   note=f"9:16, blurred background, sharp strip {round(D['strip'] * 100)} % high; the picture is shown {round(scale, 2)}× "
+                        f"({int(crop_px)} of {info.width} pixels wide are seen)" + (" — the picture may look soft: a sharper copy of the movie helps." if crop_px < 540 else "."))
+        self._check(cancel)
+
+        # 8. look: dark shots lifted, brightness evened from shot to shot
+        self._step(rid, vid, "look", state="running")
+        lifted = evened = 0
+        med = sorted(levels)[len(levels) // 2] if levels else 0.4
+        for p, v in zip(pieces, levels):
+            c = dict(p.get("color") or {})
+            add = 0.0
+            if D["lift_dark"] and v < 0.2:
+                add += min(0.12, (0.28 - v) * 0.6)
+                lifted += 1
+            if D["even_look"] and abs(v - med) > 0.08:
+                add += max(-0.05, min(0.05, (med - v) * 0.3))
+                evened += 1
+            if abs(add) > 0.005:
+                c["brightness"] = round(max(-1.0, min(1.0, float(c.get("brightness") or 0.0) + add)), 3)
+                p["color"] = c
+        self._step(rid, vid, "look", state="done", progress=1.0, note=f"{lifted} dark shot(s) lifted, {evened} evened out.")
+        self._check(cancel)
+
+        # 9. captions: the words said, small and clean, under the strip
+        self._step(rid, vid, "captions", state="running")
+        cap_id, cap_note = "off", "Captions are off in your defaults."
+        if D["captions"]:
+            movie, parts = self.runs._origin(ver["source"])
+            lines, how = words_mod.get_lines(src, a0, b0, movie=movie, parts=parts, cache_dir=self.runs.folder / "cache",
+                                             whisper=A._whisper(cancel), fingerprint=st.fingerprint)
+            kept_lines = [l for l in lines if any(l.start < p["end"] and l.end > p["start"] for p in pieces)]
+            if kept_lines:
+                f = self.runs.folder / "captions" / f"{vid}.srt"
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_text(to_srt(kept_lines), encoding="utf-8")
+                cap_id = st.link_file(str(f))
+                cap_note = f"{len(kept_lines)} lines ({how})."
+            else:
+                cap_note = "No words were found (no subtitles, no speech to text): no captions."
+        self._step(rid, vid, "captions", state="done", progress=1.0, note=cap_note)
+        self._check(cancel)
+
+        # 10. sound: split, clean voices, your levels
+        self._step(rid, vid, "sound", state="running")
+        tick = self._tick(rid, vid, "sound")
+        split_id, sound_note = "", ""
+        if D["split"] and info.has_audio:
+            try:
+                job = st.splitter.start(src, a0, b0, "fast")
+                while job.get("state") in ("downloading", "running"):
+                    if cancel.is_set():
+                        st.splitter.cancel()
+                        raise EditForgeError("Stopped.", "")
+                    tick(float(job.get("progress") or 0) * 0.99)
+                    time.sleep(1.0)
+                    job = st.splitter.status()
+                if job.get("state") in ("ready", "done") or job.get("id"):
+                    hit = st.splitter.store.find(st.fingerprint(src), a0, b0)
+                    split_id = (hit or {}).get("id") or job.get("id") or ""
+                if not split_id:
+                    sound_note = "The sound could not be split (" + str(job.get("error") or "")[:80] + "): the original sound is used. "
+            except EditForgeError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                sound_note = "The sound could not be split (" + str(exc)[:80] + "): the original sound is used. "
+        self._step(rid, vid, "sound", state="done", progress=1.0,
+                   note=sound_note + (f"Split into voices, music, effects: voices {int(D['voices'] * 100)} %, effects {int(D['effects'] * 100)} %, "
+                                      f"the movie's music {int(D['movie_music'] * 100)} %; voices cleaned ({D['noise']} noise removal)." if split_id else
+                                      ("No sound." if not info.has_audio else "")))
+        self._check(cancel)
+
+        total = sum((p["end"] - p["start"]) / p["speed"] for p in pieces)
+        # 11. the song
+        self._step(rid, vid, "song", state="running")
+        layers: List[Dict[str, Any]] = []
+        grid: List[float] = []
+        song_note = "No song chosen."
+        if rec.get("song"):
+            spath = st.resolve_input(rec["song"])
+            si = song_info(spath, total)
+            a, b = (float(rec["part"][0]), float(rec["part"][1])) if rec.get("part") else tuple(si["suggest"])
+            a, b = snap_part(si, max(0.0, a), min(si["duration"], b))
+            layers, grid, how = song_layers(rec["song"], a, b, total, D, si)
+            m = lambda t: f"{int(t // 60)}:{int(t % 60):02d}"
+            song_note = f"{Path(spath).name}: {m(a)}–{m(b)} ({si['tempo']} BPM), {how}, at {int(D['song'] * 100)} %."
+        self._step(rid, vid, "song", state="done", progress=1.0, note=song_note)
+        self._check(cancel)
+
+        # 12. cuts on the beat (never in the middle of a word)
+        self._step(rid, vid, "beats", state="running")
+        moved = kept_still = 0
+        if grid and D["beats"] and len(pieces) > 1:
+            lis = talk.Listener() if info.has_audio else None
+            at = 0.0
+            for i, p in enumerate(pieces[:-1]):
+                at += (p["end"] - p["start"]) / p["speed"]
+                near = min(grid, key=lambda g: abs(g - at))
+                delta = near - at
+                if abs(delta) < 0.02 or abs(delta) > D["beat_reach"]:
+                    continue
+                talking = False
+                if lis is not None:
+                    w = talk.read_audio(src, max(0.0, p["end"] - 0.3), 0.6)
+                    pr = lis.probs(w) if len(w) else []
+                    talking = any(v > 0.5 for v in pr)
+                new_end = p["end"] + delta * p["speed"]
+                clash = any(q is not p and q["start"] < new_end and q["end"] > p["end"] for q in pieces) if delta > 0 else False
+                if talking or clash or new_end - p["start"] < 0.4 or new_end > info.duration:
+                    kept_still += 1
+                    continue
+                p["end"] = round(new_end, 4)
+                at += delta
+                moved += 1
+        self._step(rid, vid, "beats", state="done", progress=1.0,
+                   note=(f"{moved} cut(s) moved onto the beat; {kept_still} left where they are (a word or the next shot was in the way)." if grid else
+                         "No song: the cuts stay where they are." if not rec.get("song") else "Cuts on the beat are off in your defaults."))
+        self._check(cancel)
+
+        # 13. mix and loudness: everything into the Final project
+        self._step(rid, vid, "mix", state="running")
+        total = sum((p["end"] - p["start"]) / p["speed"] for p in pieces)
+        if layers and rec.get("song"):                     # the song fitted to the length after the beat moves
+            si = song_info(st.resolve_input(rec["song"]), total)
+            a, b = (float(rec["part"][0]), float(rec["part"][1])) if rec.get("part") else tuple(si["suggest"])
+            a, b = snap_part(si, max(0.0, a), min(si["duration"], b))
+            layers, _g, _h = song_layers(rec["song"], a, b, total, D, si)
+        settings = dict(proj["settings"])
+        settings.update({"frame": frame, "shape": "original", "follow_who": D["follow_who"], "follow_feel": D["follow_feel"],
+                         "follow_room": D["follow_room"], "made_for": "youtube", "loudness_step": 0, "layers": layers,
+                         "captions": cap_id, "caption_style": D["caption_style"], "caption_size": D["caption_size"],
+                         "caption_position": "bottom", "caption_height": D["caption_height"], "noise": D["noise"],
+                         "voice_boost": D["voice_boost"], "duck": bool(D["duck"])})
+        if split_id:
+            settings.update({"mix_split": split_id, "mix_voices": D["voices"], "mix_effects": D["effects"], "mix_music": D["movie_music"]})
+        new_pieces = []
+        for p in proj["pieces"]:
+            if p["off"]:
+                new_pieces.append(p)
+        body = {"name": name, "source": ver["source"], "pieces": [dict(p) for p in pieces], "settings": settings, "texts": ver.get("texts") or [],
+                "stage": "final", "parent": vid, "version": ver.get("version") or "", "auto_final": rid}
+        pid = st.save_project(pid or uuid.uuid4().hex[:12], body)["id"]
+        self._put(rid, vid, project=pid)
+        self._step(rid, vid, "mix", state="done", progress=1.0,
+                   note=f"Loudness for YouTube (-14 LUFS, peaks under -1.5 dB). Song lowered while people talk: {'on' if D['duck'] else 'off'}.")
+        self._check(cancel)
+
+        # 14. viewer check
+        self._step(rid, vid, "check", state="running")
+        notes = []
+        if middle > len(pieces) / 2 and D["track"]:
+            notes.append(f"{middle} of {len(pieces)} sections had nothing to follow (shown in the middle)")
+        if crop_px < 540:
+            notes.append("the picture is enlarged a lot (it may look soft)")
+        if cap_id == "off" and D["captions"]:
+            notes.append("no captions (no words were found)")
+        if D["split"] and info.has_audio and not split_id:
+            notes.append("the sound was not split (the movie's music is not lowered)")
+        if rec.get("song") and not layers:
+            notes.append("the song could not be placed")
+        if total < 60 or total > 140:
+            notes.append(f"{int(total)} s long (a short is best 1:30–1:50)")
+        first = pieces[0]
+        if not (first.get("place") or {}).get("track") and D["track"]:
+            notes.append("the first seconds have nothing to follow")
+        self._put(rid, vid, checks=notes)
+        self._step(rid, vid, "check", state="done", progress=1.0,
+                   note="All good." if not notes else "Check: " + "; ".join(notes) + ".")
+        self._check(cancel)
+
+        # 15. quick preview (small and fast, to watch before you approve)
+        self._step(rid, vid, "preview", state="running")
+        tick = self._tick(rid, vid, "preview")
+        jid = self.render(pid, True)
+        self._put(rid, vid, preview=jid)
+        while True:
+            if cancel.is_set():
+                try:
+                    st.manager.cancel(jid)
+                except Exception:  # noqa: BLE001
+                    pass
+                raise EditForgeError("Stopped.", "")
+            job = st.store.get(jid) or {}
+            stt = str(job.get("status") or job.get("state") or "")
+            tick(float(job.get("progress") or 0))
+            if stt in ("done", "finished", "complete", "completed"):
+                break
+            if stt in ("failed", "error", "cancelled", "canceled"):
+                raise EditForgeError("The preview could not be made: " + str(job.get("error") or job.get("message") or "")[:200], "Open it in Final to see why.")
+            time.sleep(1.0)
+        self._step(rid, vid, "preview", state="done", progress=1.0, note="Watch it, change anything in Final, then press Approve.")

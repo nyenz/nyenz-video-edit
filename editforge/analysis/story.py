@@ -47,6 +47,17 @@ CLOSE_UP = 0.22             # the biggest person covers this share of the pictur
 # space, which a cut list cannot see). A shot's importance follows it: what it makes you feel, what it tells, its pace.
 MURCH = (0.51, 0.23, 0.10)
 DARK = 0.05
+# Dead air (what a pro editor trims first, the "first pass"): a stretch where nobody talks, nothing is heard happening,
+# nothing moves in the picture (the camera's own move does not count) and nobody reacts.
+GRID = 0.25                 # seconds per step of the activity reading
+LIVE = 0.35                 # activity below this: nothing happens
+AIR_MIN = 0.8               # nothing happens for this long at a shot's start or end: dead air
+AIR_KEEP = (0.3, 0.5)       # kept before something starts / after it ends (the breath; auto-editor's margin is 0.2 s)
+AIR_LONG = 2.5             # nothing happens this long in the middle of a shot: cut out too (a pro cuts away)
+MOVE_FLOOR = 0.08           # the least "usual" subject motion (picture widths a second): below it, the picture is still
+EDGE = 0.75                 # a blip of life this close to a shot's edge is the cut found a little late
+REACT = 2.0                 # a face seen within this many seconds after a line: a reaction (Murch: emotion)
+ACTION_ON = 0.3             # a named action sound (gunshot, crash, scream...) at least this sure: a hit
 
 
 # ------------------------------------------------------------------------------------------------ spans
@@ -125,6 +136,11 @@ class Shot:
     people: int = 0         # how many people are seen
     close: float = 0.0      # how big the biggest one is (a share of the picture)
     importance: float = 0.0
+    act: float = 0.0        # how much happens (0..1): talk, named sounds, things moving, reactions
+    subject: float = 0.0    # things moving in the picture, against the clip's usual (1 = usual), the camera not counted
+    action: float = 0.0     # the strongest named action sound (gunshot, explosion, crash, scream...)
+    feeling: float = 0.0    # laughter, crying, gasps
+    reaction: bool = False  # a face, silent, right after a line: someone reacting
 
 
 @dataclass
@@ -151,6 +167,13 @@ class Reading:
     lines: List[Any] = field(default_factory=list)      # words.Line (what is said, with times)
     names: List[str] = field(default_factory=list)      # the story's people and things (Wikipedia's plot)
     places: List[Place] = field(default_factory=list)
+    act: List[float] = field(default_factory=list)      # activity every GRID seconds from span[0]
+    air: List[Span] = field(default_factory=list)       # dead air: shot starts and ends where nothing happens
+
+    def activity(self, a: float, b: float) -> float:
+        i0 = max(0, int((a - self.span[0]) / GRID))
+        part = self.act[i0:max(i0 + 1, int((b - self.span[0]) / GRID))]
+        return sum(part) / len(part) if part else 1.0
 
     def counts(self) -> Dict[str, int]:
         return {"shots": len(self.shots), "scenes": self.scenes, "sentences": sum(1 for u in self.units if u.kind == "sentence"),
@@ -216,7 +239,8 @@ SILENT = -50.0              # dB: below this it is silence, whatever the clip is
 
 def read_clip(span: Span, cuts: Sequence[float], probs: Sequence[float], step: float, db_fine: Sequence[float],
               hop_mean: Any, feats: Any, loud_floor: float, still: float = STILL, quiet: float = -200.0,
-              lines: Optional[Sequence[Any]] = None, names: Sequence[str] = (), people: Any = None) -> Reading:
+              lines: Optional[Sequence[Any]] = None, names: Sequence[str] = (), people: Any = None,
+              heard: Any = None, moved: Any = None) -> Reading:
     """Shots, scenes, sentences, beats and dead shots of the clip ``span``.
     hop_mean(name, a, b) -> mean of 'talk' / 'loud' / 'motion' / 'score' / 'mraw' (picture change) / 'db' over a..b.
     A dead shot: nobody talks, no hit, and it is black, or both frozen (mraw < still) and quiet (db < quiet).
@@ -270,14 +294,24 @@ def read_clip(span: Span, cuts: Sequence[float], probs: Sequence[float], step: f
         for qa in exchanges(r.lines):
             r.units.append(Unit("exchange", (round(max(a, qa[0] - SENT_PAD[0]), 3), round(min(b, qa[1] + SENT_PAD[1]), 3)), 0.9,
                                 core=qa))
-        heard = [u.span for u in r.units]
+        said = [u.span for u in r.units]
         for x, y in vad:                               # talking that no line covers (subtitles skip some): still a sentence
-            if covered(heard, (x, y)) < 0.3 * (y - x):
+            if covered(said, (x, y)) < 0.3 * (y - x):
                 r.units.append(Unit("sentence", (x, y), 0.55, core=_core((x, y))))
     else:
         for x, y in vad:
             r.units.append(Unit("sentence", (x, y), 0.6 + 0.4 * min(1.0, hop_mean("loud", x, y)), core=_core((x, y))))
-    for t in beats(db_fine, a, b, loud_floor):
+    hits = beats(db_fine, a, b, loud_floor)
+    if heard is not None:                              # named hits: a gunshot, a crash, a scream (loud or not)
+        from .hear import HOP
+        g = heard.groups.get("action") or []
+        for i, v in enumerate(g):
+            t = round(heard.start + i * HOP + 0.48, 3)
+            if a <= t <= b and v >= ACTION_ON and (i == 0 or v >= g[i - 1]) and (i + 1 >= len(g) or v >= g[i + 1]) \
+                    and not any(abs(t - h) < BEAT_GAP for h in hits):
+                hits.append(t)
+        hits.sort()
+    for t in hits:
         if any(u.kind == "sentence" and u.span[0] <= t <= u.span[1] for u in r.units):
             continue                                   # a shout inside a sentence: the sentence covers it
         sp = (round(max(a, t - BEAT_BEFORE), 3), round(min(b, t + BEAT_AFTER), 3))
@@ -294,8 +328,114 @@ def read_clip(span: Span, cuts: Sequence[float], probs: Sequence[float], step: f
         is_quiet = db <= quiet + 1.0 or db < SILENT
         sh.dead = not talking and not hit and sh.talk < 0.1 and (sh.bright < DARK or (mraw < still and is_quiet))
     r.units.sort(key=lambda u: u.span)
+    read_activity(r, probs, step, hop_mean, heard, moved, still)
     rate(r)
     return r
+
+
+def read_activity(r: Reading, probs: Sequence[float], step: float, hop_mean: Any, heard: Any = None, moved: Any = None,
+                  still: float = STILL) -> None:
+    """How much happens every GRID seconds (0..1), each shot's share of it, reactions, dead shots, and the dead air."""
+    a, b = r.span
+    n = max(1, int(math.ceil((b - a) / GRID)))
+    # things moving, against what is usual in this clip (a calm drama and an action film are each judged on their own)
+    if moved is not None and moved.subject:
+        vals = sorted(moved.mean("subject", a + i * GRID, a + (i + 1) * GRID) for i in range(n))
+        usual = max(MOVE_FLOOR, vals[len(vals) // 2])   # a clip where nothing moves: noise is not motion
+        subj = [moved.mean("subject", a + i * GRID, a + (i + 1) * GRID) / usual for i in range(n)]
+    else:                                              # no optical flow here: the picture difference
+        try:
+            vals = [hop_mean("mraw", a + i * GRID, a + (i + 1) * GRID) for i in range(n)]
+        except (KeyError, TypeError):
+            vals = [1.0] * n
+        usual = max(still, sorted(vals)[len(vals) // 2])
+        subj = [v / usual for v in vals]
+    lines = [(u.core or u.span) for u in r.units if u.kind in ("sentence", "exchange")]
+    hits = [u.at for u in r.units if u.kind == "beat"]
+    ends = sorted(sp[1] for sp in lines)
+    act: List[float] = []
+    for i in range(n):
+        t0, t1 = a + i * GRID, a + (i + 1) * GRID
+        tm = (t0 + t1) / 2
+        k = int(tm / step) if step else 0
+        talk = max(probs[k] if 0 <= k < len(probs) else 0.0, 1.0 if any(x <= tm <= y for x, y in lines) else 0.0)
+        hit = 1.0 if any(abs(tm - h) <= 0.5 for h in hits) else 0.0
+        action = feeling = music = 0.0
+        if heard is not None:
+            talk = max(talk, heard.at("talk", tm) if heard.at("talk", tm) >= 0.5 else 0.0)
+            action = min(1.0, heard.at("action", tm) / ACTION_ON) if heard.at("action", tm) >= 0.15 else 0.0
+            feeling = min(1.0, heard.at("feeling", tm) / 0.3) if heard.at("feeling", tm) >= 0.1 else 0.0
+            music = heard.at("music", tm)
+        motion = max(0.0, min(1.0, (subj[i] - 0.5) / 0.7))          # half the usual: still; 1.2x the usual: busy
+        sh = r.shot_at(tm)
+        react = 0.0
+        if sh is not None and (sh.people or sh.close >= CLOSE_UP):   # a face, right after a line: a reaction
+            last = max([e for e in ends if e <= tm] or [-99.0])
+            if 0 <= tm - last <= REACT and last >= sh.span[0] - REACT:
+                react = 0.7 if sh.close >= CLOSE_UP else 0.5
+        v = max(talk, hit, action, feeling, motion, react) + 0.25 * music
+        if sh is not None and sh.bright < DARK:
+            v = min(v, max(talk, hit, action))             # a black picture: only what is heard counts
+        act.append(round(min(1.0, v), 3))
+    r.act = act
+    for sh in r.shots:
+        i0, i1 = int((sh.span[0] - a) / GRID), max(int((sh.span[0] - a) / GRID) + 1, int(math.ceil((sh.span[1] - a) / GRID)))
+        part = act[i0:i1] or [1.0]
+        sh.act = round(sum(part) / len(part), 3)
+        sh.subject = round(sum(subj[i0:i1]) / max(1, len(subj[i0:i1])), 3)
+        if heard is not None:
+            sh.action = round(heard.peak("action", *sh.span), 3)
+            sh.feeling = round(heard.peak("feeling", *sh.span), 3)
+        talking = any(covered([sh.span], sp) > 0.1 for sp in lines)
+        sh.reaction = not talking and (sh.people > 0 or sh.close >= CLOSE_UP) and any(0 <= sh.span[0] - e <= REACT for e in ends)
+        j0, j1 = int(round((sh.span[0] + EDGE - a) / GRID)), int((sh.span[1] - EDGE - a) / GRID)
+        inner = act[j0:j1] if j1 > j0 else part      # what spills over a cut (a word, a sound) is not this shot's own
+        if sh.dead and sh.bright >= DARK and sum(1 for v in inner if v >= LIVE) * GRID >= 0.75 and (sh.span[1] - sh.span[0]) >= 2 * AIR_MIN:
+            sh.dead = False                            # mostly still, but something happens in it: that part stays, the rest is air
+        if not sh.dead and max(inner) < LIVE and not sh.reaction and (sh.span[1] - sh.span[0]) >= AIR_MIN \
+                and not any(covered([(sh.span[0] + EDGE, sh.span[1] - EDGE)], sp) > 0.1 for sp in lines):
+            sh.dead = True                             # nothing happens in the whole shot
+    r.air = dead_air(r)
+
+
+def dead_air(r: Reading) -> List[Span]:
+    """Where nothing happens for AIR_MIN or more at a shot's start or end, or for AIR_LONG in its middle (what stays:
+    AIR_KEEP around what happens). Never inside what is said or hit, never a scene's first OPENING seconds (that shows the
+    place). A blip of life within EDGE of a shot's edge does not count (a cut found a few frames late)."""
+    a = r.span[0]
+    keep = [u.span for u in r.units]
+    out: List[Span] = []
+    for sh in r.shots:
+        x, y = sh.span
+        if y - x < AIR_MIN or sh.dead:
+            continue                                   # a dead shot goes whole (the plan does that)
+        lo = x + (OPENING if sh.opening else 0.0)
+        i0, i1 = int(round((x - a) / GRID)), min(len(r.act), int(math.ceil((y - a) / GRID)))
+        runs: List[List[float]] = []
+        for i in range(i0, i1):
+            t = a + i * GRID
+            if r.act[i] < LIVE:
+                if runs and abs(runs[-1][1] - t) < 1e-6:
+                    runs[-1][1] = t + GRID
+                else:
+                    runs.append([t, t + GRID])
+        for s0, e0 in runs:
+            s0, e0 = max(x, s0), min(y, e0)
+            head = s0 - x <= EDGE
+            tail = y - e0 <= EDGE
+            if head and tail:
+                continue                               # the whole shot: the dead-shot rule decides
+            if head:
+                sp = (max(lo, x), e0 - AIR_KEEP[0])
+            elif tail:
+                sp = (s0 + AIR_KEEP[1], y)
+            elif e0 - s0 >= AIR_LONG:
+                sp = (max(lo, s0 + AIR_KEEP[1]), e0 - AIR_KEEP[0])
+            else:
+                continue
+            if sp[1] - sp[0] >= AIR_MIN * (0.5 if tail or head else 1.0):
+                out.append((round(sp[0], 3), round(sp[1], 3)))
+    return [sp for sp in norm(sub(out, keep)) if sp[1] - sp[0] >= AIR_MIN * 0.5]
 
 
 def rate(r: Reading) -> None:
@@ -304,10 +444,11 @@ def rate(r: Reading) -> None:
     for sh in r.shots:
         hits = sum(1 for u in r.units if u.kind == "beat" and sh.span[0] <= u.at <= sh.span[1])
         close = 1.0 if sh.close >= CLOSE_UP else (0.5 if sh.people else 0.0)
-        emotion = 0.45 * min(1.0, sh.loud) + 0.30 * close + 0.25 * min(1.0, hits)
+        felt = max(min(1.0, hits), min(1.0, sh.action / ACTION_ON), min(1.0, sh.feeling / 0.3), 0.8 if sh.reaction else 0.0)
+        emotion = 0.40 * min(1.0, sh.loud) + 0.30 * close + 0.30 * felt
         story = max([u.weight for u in r.units if u.kind in ("sentence", "exchange") and covered([sh.span], u.span) > 0.2] or
                     [0.0])
-        rhythm = min(1.0, sh.motion)
+        rhythm = min(1.0, max(sh.motion if not r.act else 0.0, (sh.subject - 0.5) / 0.7 if r.act else 0.0))
         sh.importance = 0.0 if sh.dead else round((e_w * emotion + s_w * story + r_w * rhythm) / sum(MURCH), 4)
     r.places = []
     for scene in range(r.scenes):
@@ -335,6 +476,9 @@ def rate(r: Reading) -> None:
             why.append(f"{hits} action hit{'s' if hits != 1 else ''}")
         if close:
             why.append("close-up" if close == 1 else f"{close} close-ups")
+        reacts = sum(1 for s in shots if s.reaction)
+        if reacts:
+            why.append("a reaction" if reacts == 1 else f"{reacts} reactions")
         if dead:
             why.append(f"nothing happens for {round(size, 1)} s")
         r.places.append(Place(scene, span, round(imp, 4), "keep", True, ", ".join(why) or "quiet, something moves", lines[:3]))
@@ -421,7 +565,7 @@ def _blocks(k: List[Span], r: Reading, units: Sequence[Unit]) -> List[Tuple[floa
         edges = [a] + [c for c in r.cuts if a < c < b] + [b]
         for x, y in zip(edges, edges[1:]):
             sh = r.shot_at((x + y) / 2)
-            w = r.score(x, y) + (0.15 if sh and sh.opening else 0.0)
+            w = r.score(x, y) + (0.4 * r.activity(x, y) if r.act else 0.0) + (0.15 if sh and sh.opening else 0.0)
             out.append((w, (x, y), "shot"))
     return out
 

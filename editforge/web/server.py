@@ -211,6 +211,9 @@ class AppState:
         self.recipes_file = self.home / "recipes.json"
         from .. import automation as auto_mod
         self.auto = auto_mod.Runs(self)               # Automation: shorts out of a movie, Clips and Edit done for you
+        from .. import finalauto
+        from types import SimpleNamespace
+        self.auto.final = finalauto.FinalMaker(self.auto, lambda pid, preview: Handler._render_project(SimpleNamespace(state=self), pid, preview))
         self._fp_cache: Dict[Tuple[str, int, int], str] = {}
         self._thumb_slots = threading.Semaphore(3)
         self._lock = threading.Lock()
@@ -2216,6 +2219,10 @@ class Handler(BaseHTTPRequestHandler):
                 if self._guard() is None:
                     return
                 self._json({"runs": self.state.auto.view()})
+            elif path == "/api/auto/final/defaults":
+                if self._guard() is None:
+                    return
+                self._json(self.state.auto.final.defaults.load())
             elif re.fullmatch(rf"/api/clipsets/{clip_mod.CLIPSET_ID}", path):
                 if self._guard() is None:
                     return
@@ -2439,6 +2446,35 @@ class Handler(BaseHTTPRequestHandler):
                         except OSError:
                             continue
                 self._json({"stopped": bool(done)})
+            elif path == "/api/auto/final/defaults":
+                data = self._read_json()
+                if data is None:
+                    return
+                self._json(self.state.auto.final.defaults.save(data))
+            elif path == "/api/auto/final/style":
+                data = self._read_json()
+                if data is None:
+                    return
+                from .. import finalauto
+                self._json({"style": finalauto.style_from(self.state.resolve_input(str(data.get("file") or "")))})
+            elif path == "/api/auto/song":
+                data = self._read_json()
+                if data is None:
+                    return
+                from .. import finalauto
+                self._json(finalauto.song_info(self.state.resolve_input(str(data.get("file") or "")), _float(data.get("length"), 0.0) or None))
+            elif re.fullmatch(r"/api/auto/[0-9a-f]{12}/final", path):
+                data = self._read_json()
+                if data is None:
+                    return
+                part = data.get("part") if isinstance(data.get("part"), list) and len(data.get("part")) == 2 else None
+                self._json({"final": self.state.auto.final.start(path.split("/")[3], str(data.get("version") or ""),
+                                                                 str(data.get("song") or "") or None, [float(x) for x in part] if part else None)}, 201)
+            elif re.fullmatch(r"/api/auto/[0-9a-f]{12}/final/[0-9a-f]{12}/(stop|approve)", path):
+                if self._read_json() is None:
+                    return
+                bits = path.split("/")
+                self._json({"final": getattr(self.state.auto.final, bits[6])(bits[3], bits[5])})
             elif path == "/api/improve":
                 data = self._read_json()
                 if data is None:

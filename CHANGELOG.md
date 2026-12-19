@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.46.0 — Automation hears what happens, sees what moves, and cuts the dead air
+Built on research: auto-editor's "first pass" (cut the dead space, keep a small margin around what happens), YAMNet
+(Google's AudioSet sound classifier), optical flow (the camera's move is not action) and Murch's reaction shots.
+* **Hear what happens** (new step): every half second the sound is named: speech, music, gunshots, explosions, crashes,
+  hits, screams, laughter, crying, silence, room tone. A gunshot is a hit even when it is not loud; silence or wind
+  alone is "nothing happens". The model (YAMNet, 7.5 MB, Apache 2.0) is inside the app: no internet needed.
+* **See what moves** (new step): optical flow on a small copy of the picture, 6 times a second. The camera's own
+  move is taken out, so a slow pan over an empty room is not "action", and a person moving in a still shot is.
+* **Activity, every quarter second:** talk, named sounds, things moving, and reactions (a face, silent, right after a
+  line: Murch's emotion) together say how much happens. Each scene's importance now uses it too.
+* **Cut the dead air** (new step): where nothing happens for 0.8 s or more at the start or end of a shot, or for
+  2.5 s in its middle, it goes, keeping 0.3 s before and 0.5 s after what happens. Never a word or a hit, never the
+  first seconds of a scene (they show the place). A shot that is mostly still but has a live moment keeps that moment.
+* When the length is filled, the removed seconds that come back are the ones where most happens.
+* The editor's **Improve** menu uses the same hearing and seeing.
+
 ## 1.45.0 — Find a clip in its movie by its sound, Compare with my edit, Improve on selected sections
 (1.44.0, below, comes in this update too.)
 * **Where a clip is in its movie, by its sound:** the landmark fingerprint (the way Shazam finds a song, A. Wang 2003),
