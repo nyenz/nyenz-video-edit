@@ -14,6 +14,7 @@ How a moment is judged, all on this computer (no outside service):
 from __future__ import annotations
 
 import json
+import os
 import math
 import re
 import threading
@@ -436,7 +437,24 @@ def read_range(state: Any, file_id: str, a: float, b: float, cancel: Optional[th
     mr = [v for v in mraw[i0:i1] if v]
     return story.read_clip((a, b), cuts, probs, talk.STEP, fine, lambda name, x, y: j.mean(arrs[name], x, y), feats,
                            _pct(fine[int(a / 0.05):], 0.8) if fine else 0.0, max(story.STILL, _pct(mr, 0.1)) if mr else story.STILL,
-                           _pct(part_db, 0.3) if part_db else -200.0, lines=lines)
+                           _pct(part_db, 0.3) if part_db else -200.0, lines=lines, heard=_hear_safe(path, a, b),
+                           moved=_moves_safe(path, a, b, cuts) if b - a <= 300 else None)
+
+
+def _hear_safe(path: str, a: float, b: float) -> Any:
+    from .analysis import hear
+    try:
+        return hear.listen(path, a, b)
+    except Exception:  # noqa: BLE001 - judged by loudness instead (as before)
+        return None
+
+
+def _moves_safe(path: str, a: float, b: float, cuts: Sequence[float]) -> Any:
+    from .analysis import moves
+    try:
+        return moves.look(path, a, b, cuts)
+    except Exception:  # noqa: BLE001 - judged by picture change instead (as before)
+        return None
 
 
 # ------------------------------------------------------------------------------------------------ recognising the movie
@@ -497,9 +515,11 @@ def clean_settings(raw: Any) -> Dict[str, Any]:
             "ask": raw.get("ask") if raw.get("ask") in ("unsure", "always", "never") else "unsure"}
 
 
-_COMMON = (("words", "Read what is said", 0.06), ("people", "Find the people", 0.08), ("understand", "Understand the scenes", 0.03),
+_COMMON = (("words", "Read what is said", 0.06), ("people", "Find the people", 0.08), ("hear", "Hear what happens", 0.03),
+           ("moves", "See what moves", 0.1), ("understand", "Understand the scenes", 0.03),
            ("review", "Your choices", 0.01), ("edit", "Odd / Even", 0.01), ("sense1", "Make sense 1: mend the split", 0.02),
-           ("thin", "Every 4th second", 0.01), ("sense2", "Make sense 2: flow and story", 0.04), ("check", "Viewer check", 0.02))
+           ("thin", "Every 4th second", 0.01), ("air", "Cut the dead air", 0.01), ("sense2", "Make sense 2: flow and story", 0.04),
+           ("check", "Viewer check", 0.02))
 STEPS = {
     "movie": (("listen", "Listen to the movie", 0.18), ("type", "Recognise the movie", 0.02),
               ("scenes", "Find the scenes in the best parts", 0.52)) + _COMMON,
@@ -619,7 +639,17 @@ class Runs:
                 shorts.append(dict(s, name=(clip or {}).get("name") or s.get("name"), versions=vers,
                                    clip_ok=bool(clip and (not clip.get("trashed") or (d.get("trashed") and clip.get("auto_trashed"))))))
             f, eta = self.progress(d)
-            out.append(dict(d, shorts=shorts, settings=clean_settings(d.get("settings")), overall=round(f, 4),
+            finals = {}
+            for vid, rec in (d.get("finals") or {}).items():
+                ff, fe = self.final.progress(rec) if getattr(self, "final", None) else (0.0, None)
+                job = None
+                for key in ("render", "preview"):
+                    if rec.get(key):
+                        j = self.state.store.get(rec[key]) or {}
+                        rec = dict(rec, **{key + "_job": {"status": j.get("status"), "progress": j.get("progress"), "message": j.get("message")}})
+                finals[vid] = dict(rec, overall=round(ff, 4), eta=None if fe is None else round(fe))
+                del job
+            out.append(dict(d, finals=finals, shorts=shorts, settings=clean_settings(d.get("settings")), overall=round(f, 4),
                             eta=None if eta is None else round(eta), now=time.time(), trashed=float(d.get("trashed") or 0)))
         return out
 
@@ -1025,6 +1055,55 @@ class Runs:
         self._step(rid, "people", state="done", progress=1.0,
                    note="People and close-ups found." if found_any else "The person finder is not on this computer yet (it needs internet once): skipped.")
 
+        # 5b. hear what happens: speech, music, gunshots, crashes, screams, laughter, silence (YAMNet, in the app)
+        from .analysis import hear as hear_mod, moves as moves_mod
+        self._step(rid, "hear", state="running")
+        tick = self._ticker(rid, "hear")
+        heard_n: Dict[str, int] = {}
+        if hear_mod.available():
+            for n, q in enumerate(picks, 1):
+                try:
+                    q["heard"] = hear_mod.listen(q["item"]["path"], q["start"], q["end"], cancel,
+                                                 lambda f, n=n: tick((n - 1 + f) / len(picks)))
+                except Exception as exc:  # noqa: BLE001 - said in the note, judged by loudness instead
+                    q["heard"], heard_n["failed"] = None, 1
+                    heard_n["why"] = str(exc)[:80]
+                if cancel.is_set():
+                    raise EditForgeError("Stopped.", "")
+                for g, vals in (q["heard"].groups.items() if q["heard"] else []):
+                    if g in ("action", "feeling", "music"):
+                        heard_n[g] = heard_n.get(g, 0) + sum(1 for v in vals if v >= (0.3 if g != "music" else 0.5))
+            self._step(rid, "hear", state="done", progress=1.0,
+                       note=("The sound namer failed (" + str(heard_n.get("why")) + "): judged by loudness. " if heard_n.get("failed") else "")
+                            + f"Named the sounds: {heard_n.get('action', 0)} moments of action (gunshots, crashes, screams...), "
+                            f"{heard_n.get('feeling', 0)} of feeling (laughter, crying, gasps), music in {round(heard_n.get('music', 0) * 0.48)} s.")
+        else:
+            self._step(rid, "hear", state="done", progress=1.0, note="The sound namer could not run here: judged by loudness.")
+
+        # 5c. see what moves: optical flow, the camera's own move taken out (a pan over an empty room is not action)
+        self._step(rid, "moves", state="running")
+        tick = self._ticker(rid, "moves")
+        if moves_mod.available():
+            need = sum(q["end"] - q["start"] for q in picks) or 1.0
+            done_s = 0.0
+            moved_fail = ""
+            for q in picks:
+                d0 = done_s
+                try:
+                    q["moved"] = moves_mod.look(q["item"]["path"], q["start"], q["end"], q["cuts"], cancel,
+                                                lambda f, d0=d0, q=q: tick((d0 + f * (q["end"] - q["start"])) / need))
+                except Exception as exc:  # noqa: BLE001 - said in the note, judged by picture change instead
+                    q["moved"] = None
+                    moved_fail = str(exc)[:80]
+                if cancel.is_set():
+                    raise EditForgeError("Stopped.", "")
+                done_s += q["end"] - q["start"]
+            self._step(rid, "moves", state="done", progress=1.0,
+                       note=("Optical flow failed (" + moved_fail + "): judged by picture change." if moved_fail else
+                             "What moves in the picture found (the camera's own move left out)."))
+        else:
+            self._step(rid, "moves", state="done", progress=1.0, note="Optical flow is not on this computer: judged by picture change.")
+
         # 6. understand the scenes: shots, places, lines, questions and answers, hits, dead shots, importance
         self._step(rid, "understand", state="running")
         tick = self._ticker(rid, "understand")
@@ -1041,13 +1120,22 @@ class Runs:
             quiet = _pct(x["db"][i0:i1], 0.3) if x["db"][i0:i1] else -200.0
             q["reading"] = story.read_clip((q["start"], q["end"]), q["cuts"], x["probs"], _talk_step(), fine,
                                            lambda name, a, b, arrs=arrs, j=j: j.mean(arrs[name], a, b), q["feats"], floor, still, quiet,
-                                           lines=q["lines"], names=names, people=q["looks"] or None)
+                                           lines=q["lines"], names=names, people=q["looks"] or None,
+                                           heard=q.get("heard"), moved=q.get("moved"))
             for key, v in q["reading"].counts().items():
                 tot[key] = tot.get(key, 0) + v
             tick(n / len(picks))
+        if os.environ.get("EDITFORGE_DEBUG_READING"):          # for checking the app's judgement (tests, support)
+            dump = [{"span": q["reading"].span, "air": q["reading"].air, "act": q["reading"].act,
+                     "shots": [{k: getattr(sh, k) for k in ("span", "scene", "dead", "act", "subject", "action", "reaction", "people",
+                                                             "close", "importance", "opening")} for sh in q["reading"].shots]} for q in picks]
+            (self.folder / f"{rid}.reading.json").write_text(json.dumps(dump), encoding="utf-8")
+        air_s = sum(e - s_ for q in picks for s_, e in q["reading"].air)
+        reacts = sum(1 for q in picks for sh in q["reading"].shots if sh.reaction)
         self._step(rid, "understand", state="done", progress=1.0,
                    note=f"{tot.get('scenes', 0)} scenes, {tot.get('shots', 0)} shots, {tot.get('sentences', 0)} sentences, "
-                        f"{tot.get('exchanges', 0)} questions answered, {tot.get('beats', 0)} hits, {tot.get('close', 0)} close-ups, {tot.get('dead', 0)} dead.")
+                        f"{tot.get('exchanges', 0)} questions answered, {tot.get('beats', 0)} hits, {tot.get('close', 0)} close-ups, "
+                        f"{reacts} reactions, {tot.get('dead', 0)} dead shots, {round(air_s, 1)} s of dead air.")
 
         # 7. your choices: the scenes the app is unsure of (or all, or none) are shown to you
         self._step(rid, "review", state="running")
@@ -1124,7 +1212,7 @@ class Runs:
         for n, w in enumerate(work, 1):
             q = w["q"]
             kept0 = [(p["start"], p["end"]) for p in w["plist"] if not p.get("off")]
-            w["s1"], notes1 = story.sense_one(q["reading"], kept0, q["protect"], q["banned"])
+            w["s1"], notes1 = story.sense_one(q["reading"], kept0, q["protect"], q["banned"] + q["reading"].air)
             for key in s1:
                 s1[key] += notes1.get(key, 0)
             tick(n / len(work))
@@ -1138,6 +1226,17 @@ class Runs:
             w["thinned"] = project_mod.thin_pieces(pieces1)
         self._step(rid, "thin", state="done", progress=1.0, note="Every 4th second taken out.")
 
+        self._step(rid, "air", state="running")
+        cut_air = []
+        for w in work:
+            r_ = w["q"]["reading"]
+            kept = [(p["start"], p["end"]) for p in w["plist"] if not p.get("off")]
+            air = story.sub(r_.air, w["q"]["protect"])
+            cut_air.append(story.total(story.inter(kept, air)))
+        self._step(rid, "air", state="done", progress=1.0,
+                   note=(f"{round(sum(cut_air), 1)} s where nothing happens taken out (shot starts and ends: nobody talks, nothing "
+                         f"is heard happening, nothing moves, nobody reacts)." if sum(cut_air) > 0.05 else "No dead air found: something happens in every shot."))
+
         self._step(rid, "sense2", state="running")
         tick = self._ticker(rid, "sense2")
         sums = {"finished": 0, "beats": 0, "exchanges": 0, "dead": 0, "openings": 0, "flashes": 0, "hook": 0, "ending": 0}
@@ -1147,7 +1246,8 @@ class Runs:
             q = w["q"]
             kept = [(p["start"], p["end"]) for p in w["thinned"] if not p.get("off")]
             w["removed"] = [(p["start"], p["end"]) for p in w["thinned"] if p.get("off")]
-            w["kept"], w["notes"] = story.plan(q["reading"], kept, w["removed"], lmin, lmax, q["protect"], q["banned"])
+            w["kept"], w["notes"] = story.plan(q["reading"], kept, w["removed"], lmin, lmax, q["protect"],
+                                               q["banned"] + story.sub(q["reading"].air, q["protect"]))
             for key in sums:
                 sums[key] += int(w["notes"].get(key) or 0)
             tick(n / len(work))
