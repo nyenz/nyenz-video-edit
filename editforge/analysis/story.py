@@ -141,6 +141,10 @@ class Shot:
     action: float = 0.0     # the strongest named action sound (gunshot, explosion, crash, scream...)
     feeling: float = 0.0    # laughter, crying, gasps
     reaction: bool = False  # a face, silent, right after a line: someone reacting
+    seen_talk: float = -1.0 # how much of the shot someone is seen talking (lips matching the sound); -1: not known
+    seen: Dict[str, float] = field(default_factory=dict)   # what is on screen (CLIP groups: action, feeling, talk, ...)
+    kind: str = ""          # the most likely kind of scene ("a gunfight", "two people talking", ...)
+    credits: bool = False   # credits, a logo, a title card: never part of a short
 
 
 @dataclass
@@ -240,7 +244,7 @@ SILENT = -50.0              # dB: below this it is silence, whatever the clip is
 def read_clip(span: Span, cuts: Sequence[float], probs: Sequence[float], step: float, db_fine: Sequence[float],
               hop_mean: Any, feats: Any, loud_floor: float, still: float = STILL, quiet: float = -200.0,
               lines: Optional[Sequence[Any]] = None, names: Sequence[str] = (), people: Any = None,
-              heard: Any = None, moved: Any = None) -> Reading:
+              heard: Any = None, moved: Any = None, talkers: Sequence[Any] = (), seen: Sequence[Any] = ()) -> Reading:
     """Shots, scenes, sentences, beats and dead shots of the clip ``span``.
     hop_mean(name, a, b) -> mean of 'talk' / 'loud' / 'motion' / 'score' / 'mraw' (picture change) / 'db' over a..b.
     A dead shot: nobody talks, no hit, and it is black, or both frozen (mraw < still) and quiet (db < quiet).
@@ -328,6 +332,28 @@ def read_clip(span: Span, cuts: Sequence[float], probs: Sequence[float], step: f
         is_quiet = db <= quiet + 1.0 or db < SILENT
         sh.dead = not talking and not hit and sh.talk < 0.1 and (sh.bright < DARK or (mraw < still and is_quiet))
     r.units.sort(key=lambda u: u.span)
+    for t, res in seen or ():                          # what is on screen (one or two pictures a shot, averaged)
+        sh = r.shot_at(t)
+        if sh is None or not res:
+            continue
+        n_ = sh.seen.get("_n", 0.0)
+        for g, v in res["groups"].items():
+            sh.seen[g] = round((sh.seen.get(g, 0.0) * n_ + v) / (n_ + 1), 3)
+        sh.seen["_n"] = n_ + 1
+        if not sh.kind or res["groups"].get(r_group(res["kind"]), 0) > 0.5:
+            sh.kind = res["kind"]
+    for sh in r.shots:
+        sh.seen.pop("_n", None)
+        sh.credits = sh.seen.get("text", 0.0) >= 0.6
+    if talkers:                                        # who is seen talking, shot by shot
+        for sh in r.shots:
+            parts = [(max(sh.span[0], tk.start), min(sh.span[1], tk.start + len(tk.talker) / 25.0), tk) for tk in talkers]
+            parts = [(x, y, tk) for x, y, tk in parts if y > x and any(
+                x <= tk.start + f.frames[0] / 25.0 + 0.2 and tk.start + f.frames[-1] / 25.0 - 0.2 <= y or
+                (tk.start + f.frames[0] / 25.0 < y and tk.start + f.frames[-1] / 25.0 > x) for f in tk.faces)]
+            if parts:                                  # only where a face was really seen (else: not known)
+                seen = sum(tk.share(x, y) * (y - x) for x, y, tk in parts)
+                sh.seen_talk = round(seen / max(0.01, sh.span[1] - sh.span[0]), 3)
     read_activity(r, probs, step, hop_mean, heard, moved, still)
     rate(r)
     return r
@@ -373,6 +399,8 @@ def read_activity(r: Reading, probs: Sequence[float], step: float, hop_mean: Any
             last = max([e for e in ends if e <= tm] or [-99.0])
             if 0 <= tm - last <= REACT and last >= sh.span[0] - REACT:
                 react = 0.7 if sh.close >= CLOSE_UP else 0.5
+        if sh is not None and sh.seen.get("empty", 0.0) >= 0.6:
+            motion *= 0.6                              # moving, but nothing worth watching (an empty room, a blur)
         v = max(talk, hit, action, feeling, motion, react) + 0.25 * music
         if sh is not None and sh.bright < DARK:
             v = min(v, max(talk, hit, action))             # a black picture: only what is heard counts
@@ -388,6 +416,8 @@ def read_activity(r: Reading, probs: Sequence[float], step: float, hop_mean: Any
             sh.feeling = round(heard.peak("feeling", *sh.span), 3)
         talking = any(covered([sh.span], sp) > 0.1 for sp in lines)
         sh.reaction = not talking and (sh.people > 0 or sh.close >= CLOSE_UP) and any(0 <= sh.span[0] - e <= REACT for e in ends)
+        if not sh.reaction and talking and sh.seen_talk == 0.0 and (sh.people > 0 or sh.close >= CLOSE_UP):
+            sh.reaction = True                         # a face listening while someone else (off screen) talks
         j0, j1 = int(round((sh.span[0] + EDGE - a) / GRID)), int((sh.span[1] - EDGE - a) / GRID)
         inner = act[j0:j1] if j1 > j0 else part      # what spills over a cut (a word, a sound) is not this shot's own
         if sh.dead and sh.bright >= DARK and sum(1 for v in inner if v >= LIVE) * GRID >= 0.75 and (sh.span[1] - sh.span[0]) >= 2 * AIR_MIN:
@@ -445,10 +475,15 @@ def rate(r: Reading) -> None:
         hits = sum(1 for u in r.units if u.kind == "beat" and sh.span[0] <= u.at <= sh.span[1])
         close = 1.0 if sh.close >= CLOSE_UP else (0.5 if sh.people else 0.0)
         felt = max(min(1.0, hits), min(1.0, sh.action / ACTION_ON), min(1.0, sh.feeling / 0.3), 0.8 if sh.reaction else 0.0)
+        if sh.seen:                                    # what is on screen: a fight, a kiss, crying
+            felt = max(felt, min(1.0, (sh.seen.get("action", 0.0) + sh.seen.get("feeling", 0.0)) / 0.6))
         emotion = 0.40 * min(1.0, sh.loud) + 0.30 * close + 0.30 * felt
         story = max([u.weight for u in r.units if u.kind in ("sentence", "exchange") and covered([sh.span], u.span) > 0.2] or
                     [0.0])
-        rhythm = min(1.0, max(sh.motion if not r.act else 0.0, (sh.subject - 0.5) / 0.7 if r.act else 0.0))
+        rhythm = min(1.0, max(sh.motion if not r.act else 0.0, (sh.subject - 0.5) / 0.7 if r.act else 0.0,
+                              sh.seen.get("spectacle", 0.0) * 0.8))
+        if sh.seen.get("empty", 0.0) >= 0.6:
+            rhythm *= 0.5
         sh.importance = 0.0 if sh.dead else round((e_w * emotion + s_w * story + r_w * rhythm) / sum(MURCH), 4)
     r.places = []
     for scene in range(r.scenes):
@@ -476,6 +511,11 @@ def rate(r: Reading) -> None:
             why.append(f"{hits} action hit{'s' if hits != 1 else ''}")
         if close:
             why.append("close-up" if close == 1 else f"{close} close-ups")
+        kinds = [s.kind for s in shots if s.kind and r_group(s.kind) in ("action", "feeling", "spectacle")]
+        if kinds:
+            why.append(max(set(kinds), key=kinds.count).replace("a ", "", 1).replace("an ", "", 1))
+        if any(s.credits for s in shots):
+            why.append("credits")
         reacts = sum(1 for s in shots if s.reaction)
         if reacts:
             why.append("a reaction" if reacts == 1 else f"{reacts} reactions")
@@ -778,8 +818,9 @@ def check(r: Reading, k: Sequence[Span], lmin: float, lmax: float) -> Dict[str, 
     for u in r.units:
         if u.kind != "sentence":
             continue
-        have = covered(k, u.span)
-        if 0.05 < have < (u.span[1] - u.span[0]) - 0.05:
+        sp = u.core or u.span                         # the words themselves (the silent pad around them may go)
+        have = covered(k, sp)
+        if 0.05 < have < (sp[1] - sp[0]) - 0.05:
             cut += 1
     flashes = 0                              # a flash of a shot at a cut we made (the movie's own short shots are fine)
     for a, b in k:
@@ -871,3 +912,13 @@ def improve(r: Reading, kept: Sequence[Span], removed: Sequence[Span], how: str,
     k = inter(norm(k), [window])
     rem = sub(add(rem, sub(kept, k)), k)                   # what was taken out stays, switched off, to put back by hand
     return k, inter(rem, [window]), msg
+
+
+def r_group(kind: str) -> str:
+    """The group of a CLIP kind of scene (see analysis/onscreen.py)."""
+    try:
+        from .onscreen import _labels
+        lab = _labels()
+        return lab["groups"][lab["labels"].index(kind)]
+    except Exception:  # noqa: BLE001
+        return ""

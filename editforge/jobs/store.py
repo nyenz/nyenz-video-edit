@@ -108,6 +108,8 @@ class JobStore:
             d.pop("script", None)
             plan = d.pop("plan", None)          # large; only its warnings are useful in a list
             d["warnings"] = list(plan.get("warnings") or [])[:6] if isinstance(plan, dict) else []
+            res = d.get("result") if isinstance(d.get("result"), dict) else {}
+            d["warnings"] += [str(w) for w in (res.get("warnings") or [])][:3]     # e.g. sharpening that did not finish
             out.append(d)
         return out
 

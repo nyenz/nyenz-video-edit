@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import queue
 import threading
 import time
@@ -169,8 +170,11 @@ class JobManager:
                 ln = plan.timeline.audio.loudnorm
                 if done["loudness"] and ln:
                     done["loudness"]["chosen"] = float(ln["target"])     # the Overall loudness chosen in Export
+            out_path = result.output_path
+            if opts.get("sharpen") and not opts.get("preview"):
+                out_path = self._sharpen(job_id, out_path, opts["sharpen"], done, cancel)
             self.store.update(job_id, status="done", progress=1.0, phase="done", message="Finished", eta=0.0, result=done,
-                              output_path=result.output_path)
+                              output_path=out_path)
         except Cancelled:
             self.store.update(job_id, status="cancelled", message="Cancelled. Finished pieces are kept, so Resume continues where it stopped.")
         except EditForgeError as exc:
@@ -179,6 +183,30 @@ class JobManager:
         finally:
             with self._lock:
                 self._cancels.pop(job_id, None)
+
+    def _sharpen(self, job_id: str, path: str, band: Any, done: Dict[str, Any], cancel: threading.Event) -> str:
+        """Export's Sharpen: the finished video sharpened into "<name> (sharp)"; the unsharpened file is always kept. When
+        it fails or is stopped, the unsharpened video is the result and the reason is shown on the export."""
+        from ..analysis import sharpen
+        src = Path(path)
+        dst = src.with_name(src.stem + " (sharp)" + src.suffix)
+        tmp = src.with_name(src.stem + " (sharp).part" + src.suffix)
+        try:
+            self.store.update(job_id, phase="sharpen", message="Sharpening the picture (slow)", progress=0.0)
+            sharpen.video(str(src), str(tmp), (float(band[0]), float(band[1])), cancel,
+                          lambda f, t: self.store.update(job_id, progress=f, message=t))
+            os.replace(tmp, dst)
+            done["sharpen"] = {"ok": True, "unsharpened": str(src)}
+            return str(dst)
+        except Exception as exc:  # noqa: BLE001 - never lose the export: the unsharpened video is kept and the reason shown
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            why = exc.message if isinstance(exc, EditForgeError) else str(exc)[:200]
+            done["sharpen"] = {"ok": False, "error": why}
+            done.setdefault("warnings", []).append("Sharpening did not finish (" + why + "): this is the unsharpened video.")
+            return path
 
     def _run_combine(self, job_id: str, job: Dict[str, Any], opts: Dict[str, Any], cancel: threading.Event) -> None:
         """A job that joins two videos (see :mod:`editforge.combine`). The exceptions are handled by ``_run``."""
