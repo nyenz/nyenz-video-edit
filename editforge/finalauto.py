@@ -536,7 +536,42 @@ class FinalMaker:
         for p in pieces:
             path = SU.range_path(samples, p["start"], p["end"], [], D["follow_who"], D["follow_feel"], D["follow_room"]) if samples else []
             paths.append(path)
-        self._step(rid, vid, "track", state="done", progress=1.0)
+        # who is talking: in a section where someone is seen talking, the window follows that face (not just "a person")
+        followed_talk = 0
+        try:
+            from .analysis import speaker as speaker_mod
+            if D["track"] and speaker_mod.available() and info.has_audio:
+                lis = talk.Listener()
+                for k, p in enumerate(pieces):
+                    if cancel.is_set():
+                        raise EditForgeError("Stopped.", "")
+                    pr = lis.probs(talk.read_audio(src, p["start"], p["end"] - p["start"]))
+                    if not len(pr) or max(pr) <= 0.5 or p["end"] - p["start"] < 0.6:
+                        continue
+                    tk = speaker_mod.find(src, p["start"], p["end"], [], cancel)
+                    if tk is None or tk.share(p["start"], p["end"]) < 0.25:
+                        continue
+                    pts, t, last = [], p["start"], None
+                    while t <= p["end"] + 1e-6:
+                        bx = tk.at(t)
+                        if bx is not None:
+                            last = bx[0] + bx[2] / 2
+                        if last is not None:
+                            pts.append((round(t, 3), last))
+                        t += 0.2
+                    if len(pts) >= 2:
+                        xs = [c for _t, c in pts]   # calm: a median over 1 s, so the window does not jump between faces
+                        sm = [sorted(xs[max(0, i - 2):i + 3])[len(xs[max(0, i - 2):i + 3]) // 2] for i in range(len(xs))]
+                        paths[k] = [(t_, c) for (t_, _c), c in zip(pts, sm)]
+                        if paths[k][0][0] > p["start"]:
+                            paths[k].insert(0, (p["start"], paths[k][0][1]))
+                        followed_talk += 1
+        except EditForgeError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - said in the note
+            self._step(rid, vid, "track", note="Who is talking could not run (" + str(exc)[:80] + ").")
+        self._step(rid, vid, "track", state="done", progress=1.0,
+                   note=f"{followed_talk} section(s) follow the face that is talking.")
         self._step(rid, vid, "framing", state="running")
         for p, path in zip(pieces, paths):
             own_scale = scale

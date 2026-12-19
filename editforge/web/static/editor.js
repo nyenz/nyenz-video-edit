@@ -3772,7 +3772,7 @@ async function exportWindow() {
       if (!(await askYes("This project is already " + (pv ? "making a preview" : "exporting") + " (" + jobs.length + " running). Start another one anyway?", "Start another"))) { Exports.show(); return; }
     }
   }
-  let quality = S.proj.settings.quality || "best", esize = S.proj.settings.export_size || "4k";
+  let quality = S.proj.settings.quality || "best", esize = S.proj.settings.export_size || "4k", sharpen = !!S.proj.settings.sharpen;
   let loud = +S.proj.settings.loudness_step || 0;
   const pickLoud = (v) => {                        // heard at once in the player (it plays from the playhead): nothing is made
     loud = +v; loudTxt.textContent = loudNote(loud);
@@ -3799,8 +3799,13 @@ async function exportWindow() {
       (k > 0 && made !== "tv" ? " " + name + " turns videos louder than its standard down again, so this mostly makes the sound denser." : ""); };
   const pickMade = (v) => { made = v; change(() => { S.proj.settings.made_for = v; }, { keepVideo: true }); loudTxt.textContent = loudNote(loud); };
   const loudTxt = el("p", { class: "hint", text: loudNote(loud) });
+  const sharpNote = () => { const mins = Math.max(1, Math.round(finalTotal() * 30 * 2 / 60));
+    return sharpen ? "An AI model puts back the detail lost when the picture is enlarged (the sharp strip only). Slow: about " + (mins >= 60 ? (mins / 60).toFixed(1) + " hours" : mins + " minutes") + " on a normal computer, after the export. The normal video is kept too, named without “(sharp)”."
+      : "Off: the export is made as usual. Turn on when the picture looks soft (a wide movie enlarged to fill a tall short)."; };
+  const sharpTxt = el("p", { class: "hint", text: "" });
   const listen = btn(S.playing ? "Stop listening" : "Listen", { icon: S.playing ? "pause" : "play", cls: "sm ghost", title: "Play the video here with this loudness (nothing is made)",
     onclick: () => { if (S.playing) { pause(); listen.replaceChildren(icon("play", "s"), el("span", { text: "Listen" })); } else { if (MCTX && MCTX.state === "suspended") MCTX.resume(); applyMaster(); play(); listen.replaceChildren(icon("pause", "s"), el("span", { text: "Stop listening" })); } } });
+  sharpTxt.textContent = sharpNote();
   let starting = false;
   const status = el("div", { class: "ex-status", role: "status", "aria-live": "polite", hidden: true });
   const go = async (preview, ev) => {
@@ -3817,6 +3822,7 @@ async function exportWindow() {
       if (quality !== S.proj.settings.quality) { S.proj.settings.quality = quality; }
       S.proj.settings.export_size = esize;
       S.proj.settings.loudness_step = loud;
+      S.proj.settings.sharpen = sharpen;
       await saveNow();
       if ($("saveState").textContent === "Not saved") throw new Error("Your latest changes could not be saved, so the export would miss them. Try again in a moment.");   // never export an older version
       say("Starting…");
@@ -3846,6 +3852,8 @@ async function exportWindow() {
         segmented([[-3, "−3"], [-2, "−2"], [-1, "−1"], [0, "Standard"], [1, "+1"], [2, "+2"], [3, "+3"]], loud, pickLoud)),
       el("div", { class: "row loud-row" }, listen, loudTxt),
       el("p", { class: "hint", text: "4K + Best gives the sharpest result on YouTube (it streams 4K uploads at a higher quality, also to 1080p viewers). The file is big and takes longer." }),
+      el("div", { class: "field" }, el("span", { text: "Sharpen the picture" }), segmented([["off", "Off"], ["on", "On (slow)"]], sharpen ? "on" : "off", (v) => { sharpen = v === "on"; sharpTxt.textContent = sharpNote(); })),
+      sharpTxt,
       status,
       el("div", { class: "btns" }, btn("Quick preview file", { icon: "eye", title: "Makes a small, fast video file of the whole mix (shows in Exports). To only hear the loudness, use Listen.", onclick: (e) => go(true, e) }), el("span", { class: "grow" }), btn("Export", { icon: "export", cls: "primary big", onclick: (e) => go(false, e) }))));
   document.body.append(scrim, dlg);

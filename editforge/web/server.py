@@ -2914,7 +2914,8 @@ class Handler(BaseHTTPRequestHandler):
         opts = {"kind": "project", "preview": preview, "music_path": music_path, "layers": layers, "captions_path": captions_path, "project_id": pid,
                 "output_dir": str(self.state.outputs), "stems_home": str(self.state.home),
                 "output_name": project_mod.output_stem(proj, src, preview), "studio": proj.get("stage") == "studio",
-                "songs": [os.path.basename(x["path"]) for x in layers if not x.get("mute")][:8]}        # shown on the finished export
+                "songs": [os.path.basename(x["path"]) for x in layers if not x.get("mute")][:8],        # shown on the finished export
+                "sharpen": _sharpen_band(proj) if proj["settings"].get("sharpen") and not preview else None}
         return self.state.manager.submit(json.dumps(proj), src, "", opts)
 
     def _beats(self, ident: str) -> Dict[str, Any]:
@@ -3285,3 +3286,14 @@ def serve(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True, 
         state.previews.shutdown()
         srv.server_close()
     return 0
+
+
+def _sharpen_band(proj: Dict[str, Any]) -> List[float]:
+    """The rows Sharpen works on, as shares of the height: the sharp strip (with its soft edge) when there is one, else all."""
+    fr = proj["settings"].get("frame") or {}
+    m = fr.get("mask") or {}
+    if fr.get("bg") == "blur" and m.get("shape") == "strip" and not m.get("invert"):
+        y, h = float(m.get("y", 0.5)), float(m.get("h", 1.0))
+        pad = float(m.get("feather", 0.0)) / 100.0 + 0.02
+        return [round(max(0.0, y - h / 2 - pad), 4), round(min(1.0, y + h / 2 + pad), 4)]
+    return [0.0, 1.0]

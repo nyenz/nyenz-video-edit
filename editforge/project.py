@@ -76,7 +76,7 @@ EXPORT_SIZES: Dict[str, Optional[int]] = {"4k": 3840, "1440": 2560, "1080": 1920
 DEFAULT_SETTINGS: Dict[str, Any] = {
     "shape": "original", "transition": "none", "transition_s": 0.3, "music": "", "music_volume": 0.25, "duck": True,
     "original_sound": True, "even_loudness": False, "fade_in": 0.0, "fade_out": 0.0, "quality": "best",
-    "loudness_step": 0, "made_for": "youtube",
+    "loudness_step": 0, "made_for": "youtube", "sharpen": False,
     "captions": "off", "caption_style": "karaoke", "caption_position": "bottom", "caption_size": "medium",
     # sound clean-up
     "noise": "off", "vocals": "keep", "voice_boost": False, "compress": False, "bass": 0.0, "treble": 0.0,
@@ -493,6 +493,7 @@ def clean_settings(raw: Any) -> Dict[str, Any]:
     s["loudness_step"] = int(round(_num(raw.get("loudness_step"), 0.0, -LOUDNESS_STEPS, LOUDNESS_STEPS)))
     s["made_for"] = raw.get("made_for") if raw.get("made_for") in MADE_FOR else "youtube"
     s["export_size"] = raw.get("export_size") if raw.get("export_size") in EXPORT_SIZES else "4k"
+    s["sharpen"] = bool(raw.get("sharpen", False))
     s["captions"] = str(raw.get("captions") or "off")[:300]          # "off", "auto" (listen to the speech) or a subtitle file id
     if raw.get("caption_style") in CAPTION_STYLES:
         s["caption_style"] = raw["caption_style"]

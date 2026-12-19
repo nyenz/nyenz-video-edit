@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.47.0 — Four AI helpers inside the app: every cut, who is talking, what is on screen, sharpen
+All four run on your computer from the app's own files (no internet, no outside service), each with a free licence
+(MIT or BSD) listed in editforge/models/README.md.
+* **Every cut** (TransNetV2, in "Find the scenes"): a network trained only to find where one shot ends finds soft cuts
+  (fades, dissolves) and fast ones. It works together with the old finder: on a fast fight scene each caught real cuts
+  the other missed (9 more found in the Riddick short), so both are used.
+* **Who is talking** (new step; YuNet faces + LR-ASD): faces are followed and their lips matched to the sound. A face
+  listening while someone else talks off screen counts as a reaction. In Final's automation the window follows the face
+  that is talking.
+* **See what is on screen** (new step; CLIP): one picture a shot says what kind of scene it is: a fight, a gunfight, an
+  explosion, a chase, crying, laughing, a kiss, talking, a big view, an empty room, credits, a logo. Action and feeling
+  raise a scene's importance; empty pictures lower it; **credits, studio logos and title cards are never used** (with
+  the sentence said under them, so no line is cut).
+* **Sharpen the picture** (Export, Off by default, slow): Real-ESRGAN puts back detail lost when a wide movie is
+  enlarged to fill a tall short. Only the sharp strip is worked on; the normal video is always kept next to the
+  "(sharp)" one, and if sharpening stops or fails you get the normal video with the reason shown.
+* The viewer check counts a sentence as cut only when its words are cut (not the silence around them).
+
 ## 1.46.0 — Automation hears what happens, sees what moves, and cuts the dead air
 Built on research: auto-editor's "first pass" (cut the dead space, keep a small margin around what happens), YAMNet
 (Google's AudioSet sound classifier), optical flow (the camera's move is not action) and Murch's reaction shots.

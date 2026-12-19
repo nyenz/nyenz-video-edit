@@ -59,12 +59,12 @@ def test_automation_from_home_to_the_edit_page(live, page, film_id):
     assert run["settings"] == {"shorts": 2, "lmin": 60, "lmax": 80, "versions": "both", "mode": "movie", "ask": "never"}
     assert run["name"] == "The Test Film (2024)"                                            # the title and year come from the file name
     assert run["kind"]["type"] in ("action", "horror", "comedy", "drama", "mixed")
-    assert [s["key"] for s in run["steps"]] == ["listen", "type", "scenes", "words", "people", "hear", "moves", "understand", "review", "edit", "sense1", "thin", "air", "sense2", "check"]
-    assert [s["state"] for s in run["steps"]] == ["done"] * 15
+    assert [s["key"] for s in run["steps"]] == ["listen", "type", "scenes", "words", "people", "hear", "speakers", "moves", "onscreen", "understand", "review", "edit", "sense1", "thin", "air", "sense2", "check"]
+    assert [s["state"] for s in run["steps"]] == ["done"] * 17
     assert run["shorts"] and all(len(s["versions"]) == 2 for s in run["shorts"])
     # the page shows it as ready, with every step ticked, without a reload
     page.wait_for_selector(".auto-run .pill >> text=Ready to check", timeout=15000)
-    assert page.locator(".auto-step.done").count() == 15
+    assert page.locator(".auto-step.done").count() == 17
     page.wait_for_selector(".auto-movie")                                              # what the movie was recognised as (or not)
     # the quiet middle (30..60 s) is left out of every version
     for s in run["shorts"]:
@@ -170,7 +170,7 @@ def test_from_my_own_clips(live, page, film_id):
     rid = live.call("GET", "/api/auto")["runs"][0]["id"]
     run = wait_done(live, rid)
     assert run["state"] == "done", run.get("error")
-    assert [s["key"] for s in run["steps"]] == ["listen", "type", "scenes", "words", "people", "hear", "moves", "understand", "review", "edit", "sense1", "thin", "air", "sense2", "check"]
+    assert [s["key"] for s in run["steps"]] == ["listen", "type", "scenes", "words", "people", "hear", "speakers", "moves", "onscreen", "understand", "review", "edit", "sense1", "thin", "air", "sense2", "check"]
     assert len(run["shorts"]) == 1 and run["shorts"][0]["start"] == 0 and len(run["shorts"][0]["versions"]) == 2
     for v in run["shorts"][0]["versions"]:
         assert v["length"] <= 80.01
