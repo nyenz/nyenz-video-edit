@@ -23,6 +23,8 @@ SR = 16000
 DETECT_W = 640              # frames are searched for faces at this width (small faces in wide shots still found)
 MIN_FACE = 0.04             # faces smaller than this share of the picture height are too small to read lips
 MIN_TRACK = 10              # frames (0.4 s): a face seen for less is not followed
+BLOCK = 200                 # frames read at once
+EVERY = 3                   # faces are looked for on every third frame (they hardly move in a twelfth of a second)
 GAP = 10                    # frames a face may be missed and still be the same face
 CS = 0.4                    # how much larger than the face box the cut-out is (the demo's value)
 
@@ -155,8 +157,9 @@ def _crop(gray: Any, box: Tuple[float, float, float, float], W: int, H: int) -> 
 
 
 def find(path: str, start: float, end: float, cuts: Sequence[float] = (), cancel: Optional[threading.Event] = None,
-         progress: Optional[Callable[[float], None]] = None) -> Optional[Talk]:
-    """Who talks in path's start..end. Faces are never followed across a cut."""
+         progress: Optional[Callable[[float], None]] = None, sound: Optional[str] = None, sound_shift: float = 0.0) -> Optional[Talk]:
+    """Who talks in path's start..end. Faces are never followed across a cut. ``sound``: another file with the sound (the
+    voices alone, or the movie when ``path`` is a silent working copy); path's time t is its time t + sound_shift."""
     if not available():
         return None
     import cv2
@@ -178,6 +181,7 @@ def find(path: str, start: float, end: float, cuts: Sequence[float] = (), cancel
     want = int(length * FPS) + 1
     live: List[Face] = []
     done: List[Face] = []
+    recent: Dict[int, Any] = {}                       # the last few frames (grey)
     n = 0
     try:
         while True:
@@ -191,10 +195,15 @@ def find(path: str, start: float, end: float, cuts: Sequence[float] = (), cancel
             if n in cut_frames:                        # a new shot: nobody carries over
                 done += live
                 live = []
+            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+            recent[n] = gray
+            recent.pop(n - EVERY - 1, None)
+            if n % EVERY and n not in cut_frames and n + 1 not in cut_frames:      # looked for on every third frame; the lips in between are still seen
+                n += 1
+                continue
             _ok, found = det.detect(img)
             boxes = [(float(f[0]) / W, float(f[1]) / H, float(f[2]) / W, float(f[3]) / H) for f in (found if found is not None else [])
                      if f[3] / H >= MIN_FACE]
-            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
             used: set = set()
             for face in live:
                 best, bi = 0.3, -1
@@ -203,25 +212,26 @@ def find(path: str, start: float, end: float, cuts: Sequence[float] = (), cancel
                         best, bi = _iou(face.boxes[-1], b), j
                 if bi >= 0:
                     used.add(bi)
-                    last = face.frames[-1]
-                    for k in range(last + 1, n):        # the frames it was missed: in between, the last face seen
+                    last, was = face.frames[-1], face.boxes[-1]
+                    for k in range(last + 1, n):        # the frames in between: the box in between, the real picture when it is still here
                         f_ = (k - last) / (n - last)
+                        bx = tuple(p + (q - p) * f_ for p, q in zip(was, boxes[bi]))
                         face.frames.append(k)
-                        face.boxes.append(tuple(p + (q - p) * f_ for p, q in zip(face.boxes[-1], boxes[bi])))
-                        face.crops[k] = face.crops[last]
+                        face.boxes.append(bx)
+                        face.crops[k] = _crop(recent[k], bx, W, H) if k in recent else face.crops[last]
                     face.frames.append(n)
                     face.boxes.append(boxes[bi])
                     face.crops[n] = _crop(gray, boxes[bi], W, H)
                     face.misses = 0
                 else:
-                    face.misses += 1
+                    face.misses += EVERY
             for j, b in enumerate(boxes):
                 if j not in used:
                     live.append(Face(frames=[n], boxes=[b], crops={n: _crop(gray, b, W, H)}))
             done += [f for f in live if f.misses > GAP]
             live = [f for f in live if f.misses <= GAP]
             n += 1
-            if progress and n % 25 == 0:
+            if progress and n % (EVERY * 8) == 1:
                 progress(min(0.8, 0.8 * n / want))
     finally:
         try:
@@ -233,7 +243,7 @@ def find(path: str, start: float, end: float, cuts: Sequence[float] = (), cancel
     out = Talk(start=start, faces=faces, talker=[-1] * n)
     if not faces:
         return out
-    feats = mfcc(read_audio(path, start, length))
+    feats = mfcc(read_audio(sound or path, max(0.0, start + (sound_shift if sound else 0.0)), length))
     aud, vis, back = _sessions()
     best = [(-99.0, -1)] * n
     for fi, f in enumerate(faces):
@@ -249,15 +259,25 @@ def find(path: str, start: float, end: float, cuts: Sequence[float] = (), cancel
         audio = feats[a0:a0 + 4 * len(frames)]
         m = min(len(video), len(audio) // 4)
         video, audio = video[:m], audio[:4 * m]
+        # the lips and the sound are each read once (in blocks); only the last, light part looks at them in windows of 1, 2
+        # and 4 s, as the demo does with all of it (three times the work for the same answer)
+        ae, ve = [], []
+        for i in range(0, m, BLOCK):
+            j = min(m, i + BLOCK)
+            if m - j < 12:
+                j = m
+            ae.append(aud.run(None, {"audio_feature": audio[None, 4 * i:4 * j]})[0])
+            ve.append(vis.run(None, {"visual_feature": video[None, i:j]})[0])
+            if j == m:
+                break
+        ae, ve = np.concatenate(ae, axis=1), np.concatenate(ve, axis=1)
+        m = min(m, ae.shape[1], ve.shape[1])
         per = []
-        for secs in (1, 2, 4):                          # the demo's windows, averaged
-            win = secs * FPS
+        for secs in (1, 2, 4):
             sc: List[float] = []
-            for i in range(0, m, win):
-                j = min(m, i + win)
-                ae = aud.run(None, {"audio_feature": audio[None, 4 * i:4 * j]})[0]
-                ve = vis.run(None, {"visual_feature": video[None, i:j]})[0]
-                sc += [float(v) for v in back.run(None, {"audio_embed": ae, "visual_embed": ve})[0].ravel()]
+            for i in range(0, m, secs * FPS):
+                j = min(m, i + secs * FPS)
+                sc += [float(v) for v in back.run(None, {"audio_embed": ae[:, i:j], "visual_embed": ve[:, i:j]})[0].ravel()]
             per.append(sc[:m])
         s = np.mean(per, axis=0)
         s = np.convolve(s, np.ones(5) / 5, "same")      # smoothed over 0.2 s (as the demo does)

@@ -377,7 +377,7 @@ class ItemBuilder:
         back = f"scale={bw}:{bh},crop={W}:{H}"
         if fr.get("bg") == "blur":
             sigma = 1.0 + float(fr.get("blur", 50)) / 100.0 * min(W, H) * 0.06
-            back += f",gblur=sigma={sigma:.2f}:steps=2"
+            back = self._blurred(bw, bh, W, H, sigma)
         else:
             color = "white" if fr.get("bg") == "white" else "black"
             back += f",drawbox=x=0:y=0:w=iw:h=ih:color={color}@1:t=fill"
@@ -420,18 +420,65 @@ class ItemBuilder:
             fr = dict(fr, mask={"shape": "all", "feather": 0.0})
             mask = "all"
         if mask == "none":
-            g.add_raw(f"[{bg}][{fg}]overlay=x='(W-w)/2+{ox}':y='(H-h)/2+{oy}':format=auto,format=yuv420p[{top}]")
+            g.add_raw(f"[{bg}][{fg}]overlay=x='(W-w)/2+{ox}':y='(H-h)/2+{oy}':format=yuv420,format=yuv420p[{top}]")
             return top, Dims(W, H)
-        g.add_raw(f"[{bg}]split=2[{bg1}][{bg2}]")
-        sharp, alpha, cut, res = g.label("ks"), g.label("km"), g.label("kc"), g.label("kr")
-        g.add_raw(f"[{bg1}][{fg}]overlay=x='(W-w)/2+{ox}':y='(H-h)/2+{oy}':format=auto,format=yuva420p[{sharp}]")
         pcx, pcy = W / 2 + dx0, H / 2 + dy0
         rect = {"l": pcx - fw / 2, "r": pcx + fw / 2, "t": pcy - fh / 2, "b": pcy + fh / 2, "W": W, "H": H,
                 "rot": rot if abs(rot) > 0.01 else 0.0, "cx": pcx, "cy": pcy, "hw": fw / 2, "hh": fh / 2}
-        g.add_raw(f"{self.mask_source(fr['mask'], W, H, n, rect, edge_r)}[{alpha}]")
+        # Only the part of the canvas where the mask lets the sharp picture through is blended (a strip on a tall 4K canvas is
+        # half of it); the rest of the background goes by untouched.
+        bx, by, bw2, bh2 = self._mask_box(fr["mask"], W, H, rect, edge_r)
+        g.add_raw(f"[{bg}]split=2[{bg1}][{bg2}]")
+        sharp, alpha, cut, res = g.label("ks"), g.label("km"), g.label("kc"), g.label("kr")
+        part = f"crop={bw2}:{bh2}:{bx}:{by}"
+        whole = (bw2, bh2) == (W, H)
+        if not whole:
+            g.add_raw(f"[{bg1}]{part}[{bg1}p]")
+            bg1 += "p"
+        # (trunc first: overlay cuts a fraction off towards zero, so taking bx off a fraction could land two pixels away)
+        g.add_raw(f"[{bg1}][{fg}]overlay=x='trunc(({W}-w)/2+{ox})-{bx}':y='trunc(({H}-h)/2+{oy})-{by}':format=yuv420,format=yuva420p[{sharp}]")
+        g.add_raw(f"{self.mask_source(fr['mask'], W, H, n, rect, edge_r, '' if whole else part)}[{alpha}]")
         g.add_raw(f"[{sharp}][{alpha}]alphamerge[{cut}]")
-        g.add_raw(f"[{bg2}][{cut}]overlay=0:0:format=auto,format=yuv420p[{res}]")
+        g.add_raw(f"[{bg2}][{cut}]overlay={bx}:{by}:format=yuv420,format=yuv420p[{res}]")
         return res, Dims(W, H)
+
+    @staticmethod
+    def _blurred(bw: int, bh: int, W: int, H: int, sigma: float) -> str:
+        """The background: the picture filling the canvas, blurred. A wide blur leaves nothing finer than itself, so it is
+        made on a small copy and enlarged smoothly: the same picture, without a 9204 x 3840 one for every frame."""
+        s = 1
+        while s < 16 and sigma / (s * 2) >= 5.0:
+            s *= 2
+        if s == 1:
+            return f"scale={bw}:{bh},crop={W}:{H},gblur=sigma={sigma:.2f}:steps=2"
+        w, h = max(2, round(W / s)), max(2, round(H / s))
+        # The colour is blurred twice as wide, as it always was (a video keeps its colour at half size, and gblur counts pixels).
+        # (full colour in the small copy: with half of it, a crop can only start on every second pixel, and there that is far)
+        return (f"scale={max(w, round(bw / s))}:{max(h, round(bh / s))}:flags=area,format=yuv444p,crop={w}:{h}:exact=1,"
+                f"gblur=sigma={sigma * w / W:.3f}:sigmaV={sigma * h / H:.3f}:steps=2:planes=1,"
+                f"gblur=sigma={2 * sigma * w / W:.3f}:sigmaV={2 * sigma * h / H:.3f}:steps=2:planes=6,scale={W}:{H}:flags=bicubic")
+
+    @staticmethod
+    def _mask_box(m: Dict[str, Any], W: int, H: int, rect: Dict[str, Any], edge_r: float) -> Tuple[int, int, int, int]:
+        """The part of the canvas outside which the mask is black for sure: (x, y, w, h), even numbers."""
+        l, t, r, b = 0.0, 0.0, float(W), float(H)
+        feather = float(m.get("feather", 0.0))
+        sigma = feather / 100.0 * min(W, H) * 0.08 if feather > 0.5 else 0.0
+        if not rect.get("rot") and max(edge_r, 2.0 * sigma) > 0.5:       # the picture's own soft border: nothing outside the picture
+            l, t, r, b = max(l, rect["l"]), max(t, rect["t"]), min(r, rect["r"]), min(b, rect["b"])
+        if not m.get("invert") and abs(float(m.get("rot", 0.0) or 0.0)) < 1e-3:
+            cx, cy, pad = float(m.get("x", 0.5)) * W, float(m.get("y", 0.5)) * H, 5.0 * sigma + 4
+            hw, hh = max(1.0, float(m.get("w", 0.5)) * W / 2) + pad, max(1.0, float(m.get("h", 0.3)) * H / 2) + pad
+            shape = m.get("shape")
+            if shape in ("rect", "circle", "vstrip"):
+                l, r = max(l, cx - hw), min(r, cx + hw)
+            if shape in ("rect", "circle") or shape not in ("vstrip", "split", "all"):
+                t, b = max(t, cy - hh), min(b, cy + hh)
+        x0, y0 = max(0, int(l) // 2 * 2), max(0, int(t) // 2 * 2)
+        x1, y1 = min(W, -(-int(math.ceil(r)) // 2) * 2), min(H, -(-int(math.ceil(b)) // 2) * 2)
+        if x1 - x0 < 16 or y1 - y0 < 16 or (x1 - x0) * (y1 - y0) > 0.9 * W * H:
+            return 0, 0, W, H
+        return x0, y0, x1 - x0, y1 - y0
 
     @staticmethod
     def _visible_part(cw: int, ch: int, k: float, fw: int, fh: int, W: int, H: int, dx: float, dy: float, rot: float):
@@ -493,11 +540,12 @@ class ItemBuilder:
         dv = f"(({sy})+{sh / 2:.1f})*{k:.6f}-{fh / 2:.1f}"
         return sx, sy, sw, sh, f"({du})*{c:.6f}-({dv})*{s_:.6f}", f"({du})*{s_:.6f}+({dv})*{c:.6f}"
 
-    def mask_source(self, m: Dict[str, Any], W: int, H: int, n: int, rect: Optional[Dict[str, Any]] = None, edge_r: float = 0.0) -> str:
+    def mask_source(self, m: Dict[str, Any], W: int, H: int, n: int, rect: Optional[Dict[str, Any]] = None, edge_r: float = 0.0,
+                    part: str = "") -> str:
         """A grey picture (white = the sharp picture shows) drawn ONCE and repeated for ``n`` frames.
 
         ``rect`` is where the sharp picture sits ({l, t, r, b, rot, cx, cy, hw, hh}); with a soft edge the picture's own
-        inner borders fade out too, so no thin line is left where the picture simply stops."""
+        inner borders fade out too, so no thin line is left where the picture simply stops. ``part``: a crop of it."""
         cx, cy = float(m.get("x", 0.5)) * W, float(m.get("y", 0.5)) * H
         hw, hh = max(1.0, float(m.get("w", 0.5)) * W / 2), max(1.0, float(m.get("h", 0.3)) * H / 2)
         shape = m.get("shape")
@@ -522,15 +570,23 @@ class ItemBuilder:
             e = f"lte(abs({v}),{hh:.1f})"
         if m.get("invert"):
             e = f"1-{e}"
-        chain = (f"color=c=black:s={W}x{H}:r={fps_str(self.F)},trim=end_frame=1,format=gray,geq=lum='255*({e})'")
+        # The same on every column (a level band): a few columns are drawn and widened. Drawing a 4K mask pixel by pixel took
+        # seconds, again for every cut.
+        level = abs(turn) <= 1e-4 and shape not in ("rect", "circle", "vstrip") and \
+            not (rect and (rect.get("rot") or ((rect["l"] > 1.0 or rect["r"] < rect["W"] - 1.0) and (edge_r > 0.5 or float(m.get("feather", 0.0)) > 0.5))))
+        chain = (f"color=c=black:s={16 if level else W}x{H}:r={fps_str(self.F)},trim=end_frame=1,format=gray,geq=lum='255*({e})'")
         feather = float(m.get("feather", 0.0))
         fade = edge_r
         if feather > 0.5:
             sigma = feather / 100.0 * min(W, H) * 0.08
-            chain += f",gblur=sigma={sigma:.2f}:steps=3"
+            chain += f",gblur=sigma={0.01 if level else sigma:.2f}:sigmaV={sigma:.2f}:steps=3"        # (across, a level band has nothing to blur)
             fade = max(fade, 2.0 * sigma)
         if rect and fade > 0.5:
             chain += f",geq=lum='lum(X,Y)*({self._edge_fade(rect, fade)})'"
+        if level:
+            chain += f",scale={W}:{H}:flags=neighbor"
+        if part:
+            chain += "," + part
         chain += f",loop=loop={max(0, n - 1)}:size=1:start=0,setpts=N/({self.Ff:.9f}*TB)"
         return chain
 
@@ -763,7 +819,33 @@ class ItemBuilder:
         # count the time from the samples (an item whose sound ran out early gets padding without timestamps, and
         # 'PTS-STARTPTS' of those stopped the join with "Invalid data")
         cur = g.add(cur, f"apad,atrim=end_sample={samples},asetpts=N/SR/TB", "az")
+        head, tail = cut_edges(self.tl, it)
+        n = min(int(self.sr * CUT_FADE), samples // 4)
+        if n > 8 and head:
+            cur = g.add(cur, f"afade=t=in:ss=0:ns={n}:curve=hsin", "ei")
+        if n > 8 and tail:
+            cur = g.add(cur, f"afade=t=out:ss={samples - n}:ns={n}:curve=hsin", "eo")
         return cur
+
+
+CUT_FADE = 0.005            # seconds: the sound dips this shortly on each side of a cut
+
+
+def cut_edges(tl: Any, it: Any) -> Tuple[bool, bool]:
+    """Does this item start / end at a cut where the sound jumps? Two waves put together at any moment do not meet: that is
+    heard as a click (over 100 times the usual step was measured). A 5 ms dip on both sides removes it and cannot be heard.
+    Where the video simply goes on (a scene change inside one kept part), or a transition blends the sound, nothing is done."""
+    seg, segs = it.seg, tl.segments
+    k = next((i for i, s in enumerate(segs) if s is seg), -1)
+    if k < 0:
+        return False, False
+
+    def goes_on(p: Any, q: Any) -> bool:
+        return (p.src_start_f + p.src_len_f == q.src_start_f and abs(p.speed - q.speed) < 1e-9 and not p.reverse and not q.reverse
+                and p.mute == q.mute and p.kind == q.kind)
+    head = it.u0 == 0 and seg.join_in is None and (k == 0 or not goes_on(segs[k - 1], seg))
+    tail = it.u0 + it.n >= seg.frames and seg.join_out is None and (k + 1 == len(segs) or not goes_on(seg, segs[k + 1]))
+    return head, tail
 
 
 # ---- overlays applied to a whole piece (after its items are joined) ---------------------------------

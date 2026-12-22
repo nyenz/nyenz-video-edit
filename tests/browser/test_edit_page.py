@@ -127,8 +127,7 @@ def test_the_three_buttons_in_order(live, page, movie_id):
     page.locator(".vfolder .vf-h").first.click()
     # Home, Final: the same folder holds the Final project
     page.click("#phases .phase:nth-child(3)")
-    page.wait_for_selector(".vfolder .pcard")
-    assert page.locator(".vfolder").count() == 1 and page.locator(".vfolder .pcard").count() == 1
+    page.wait_for_function("(id) => { const c = document.querySelectorAll('.vfolder .pcard'); return H.phase === 'final' && [...document.querySelectorAll('.vfolder')].some((f) => f.querySelectorAll('.pcard').length === 1); }", arg=pid)
     assert page.errors == []
 
 

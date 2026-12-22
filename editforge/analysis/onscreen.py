@@ -1,11 +1,12 @@
 """What is on screen: CLIP (OpenAI, ViT-B/32, 8-bit) looks at one picture of a shot and says which kind of scene it is
 most like: a fight, a gunfight, an explosion, a chase, crying, laughing, a kiss, two people talking, a landscape, an
-empty room, a blurry or dark picture, end credits, a studio logo, a black screen.
+empty room, end credits, a studio logo, a black screen.
 
 The picture model ships inside the app (models/clip_vision.onnx). The words were turned into CLIP's numbers once, when
 the app was built (models/clip_labels.json), so the app needs no text model. Groups:
 
     action, feeling, talk, spectacle   something worth watching
+    detail                             an object, a machine, a building, someone walking: tells something, calmly
     empty                              nothing to watch
     text                               credits, logos, title cards: never part of a short
 """
@@ -19,7 +20,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
-GROUPS = ("action", "feeling", "talk", "spectacle", "empty", "text")
+GROUPS = ("action", "feeling", "talk", "spectacle", "detail", "empty", "text")
 MEAN = (0.48145466, 0.4578275, 0.40821073)
 STD = (0.26862954, 0.26130258, 0.27577711)
 
@@ -79,11 +80,12 @@ def judge(pictures: Sequence[Any]) -> List[Dict[str, Any]]:
         logits = 100.0 * emb @ lab["embeds"].T
         pr = np.exp(logits - logits.max(axis=1, keepdims=True))
         pr /= pr.sum(axis=1, keepdims=True)
-        for row in pr:
+        for row, vec in zip(pr, emb):
             g = {name: 0.0 for name in GROUPS}
             for v, grp in zip(row, lab["groups"]):
                 g[grp] += float(v)
-            out.append({"groups": {k: round(v, 3) for k, v in g.items()}, "kind": lab["labels"][int(row.argmax())]})
+            out.append({"groups": {k: round(v, 3) for k, v in g.items()}, "kind": lab["labels"][int(row.argmax())],
+                        "vec": vec.astype(np.float32)})       # CLIP's numbers for the picture: how alike two shots are
     return out
 
 

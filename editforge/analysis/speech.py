@@ -26,6 +26,7 @@ class Word:
     text: str
     start: float
     end: float
+    sure: float = 1.0                    # how sure speech to text is of it (0..1)
 
     def to_list(self) -> list:
         return [self.text, round(self.start, 3), round(self.end, 3)]
@@ -131,14 +132,45 @@ def import_transcript(path: str) -> List[Word]:
     return sorted(words, key=lambda w: w.start)
 
 
+WORD_MAX = 1.2              # seconds: no spoken word is longer (Whisper sometimes starts a word before a long silence)
+_MODELS: Dict[Tuple[str, str], Any] = {}
+_MODEL_LOCK = threading.Lock()
+
+
+def _whisper_model(model: str, dev: str) -> Any:
+    """The loaded model, kept for the next transcript (loading it takes a second or more each time)."""
+    from faster_whisper import WhisperModel  # type: ignore
+    with _MODEL_LOCK:
+        wm = _MODELS.get((model, dev))
+        if wm is None:
+            wm = WhisperModel(model, device=dev, compute_type="float16" if dev == "cuda" else "int8")
+            _MODELS.clear()
+            _MODELS[(model, dev)] = wm
+        return wm
+
+
+def read_pcm(path: str, start: float = 0.0, length: Optional[float] = None) -> Any:
+    """The sound of a file (or a part of it) as Whisper wants it: one channel, 16000 samples a second, -1..1."""
+    import subprocess
+    import numpy as np
+    from ..core.ffmpeg import get_tools
+    r = subprocess.run([get_tools().ffmpeg, "-nostdin", "-v", "error"] + (["-ss", f"{start:.3f}"] if start > 0 else [])
+                       + (["-t", f"{length:.3f}"] if length else []) + ["-i", path, "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "-"],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
+    if r.returncode != 0 and not r.stdout:
+        raise MediaError("The sound could not be read for the words.", "Check that the file plays.", r.stderr.decode("utf-8", "replace")[-800:])
+    return np.frombuffer(r.stdout[:len(r.stdout) // 4 * 4], np.float32)
+
+
 def transcribe(path: str, *, language: str = "auto", model: str = "base", device: str = "auto",
-               cancel: Optional[threading.Event] = None) -> Tuple[List[Word], str]:
-    """Transcribe with faster-whisper (word-level timing). Returns (words, language)."""
+               cancel: Optional[threading.Event] = None, gentle: bool = False, start: float = 0.0,
+               length: Optional[float] = None) -> Tuple[List[Word], str]:
+    """Transcribe with faster-whisper (word-level timing). Returns (words, language). ``gentle``: also quiet lines.
+    ``start``/``length``: only that part of the file (the times are then counted from ``start``)."""
     if not whisper_available():
         raise FeatureUnavailable(
             "Automatic captions are switched off because the free 'faster-whisper' add-on is not installed.",
             "Install it with:  pip install faster-whisper   -- or give your own transcript: captions transcript=my.srt")
-    from faster_whisper import WhisperModel  # type: ignore
     dev = "cpu" if device in ("auto", "cpu") else device
     if device == "auto":
         try:
@@ -154,13 +186,20 @@ def transcribe(path: str, *, language: str = "auto", model: str = "base", device
         except Exception:  # noqa: BLE001
             pass
     try:
-        wm = WhisperModel(model, device=dev, compute_type="float16" if dev == "cuda" else "int8")
+        wm = _whisper_model(model, dev)
     except Exception as exc:
         raise MediaError(f"Whisper could not load the model '{model}' ({exc}).",
                          "The first use of a model name downloads it once, which needs internet. "
                          "Connect once and try again, or give model=<folder that holds a downloaded model>.")
-    segments, info = wm.transcribe(path, language=None if language == "auto" else language, word_timestamps=True,
-                                   vad_filter=True)
+    # The sound is read with the app's own FFmpeg and handed over as samples. Whisper's own reader (PyAV) is not used: a
+    # newer PyAV (19) no longer takes an option faster-whisper gives it, and every transcript failed because of that.
+    pcm = read_pcm(path, start, length)
+    if not len(pcm):
+        return [], language
+    opts: Dict[str, Any] = dict(word_timestamps=True, vad_filter=True)
+    if gentle:                                           # quiet or half-covered lines too (a movie: music and action over the words)
+        opts.update(vad_parameters=dict(threshold=0.25, min_silence_duration_ms=700, speech_pad_ms=500))
+    segments, info = wm.transcribe(pcm, language=None if language == "auto" else language, **opts)
     words: List[Word] = []
     for seg in segments:
         if cancel is not None and cancel.is_set():
@@ -168,5 +207,35 @@ def transcribe(path: str, *, language: str = "auto", model: str = "base", device
         for w in (seg.words or []):
             text = (w.word or "").strip()
             if text:
-                words.append(Word(text, float(w.start), float(w.end)))
+                a, b = float(w.start), float(w.end)
+                if b - a > WORD_MAX:                    # a word stretched over a silence before it: only its end is right
+                    a = b - WORD_MAX
+                words.append(Word(text, a, b, float(getattr(w, "probability", 1.0) or 0.0)))
     return words, getattr(info, "language", language)
+
+
+def listen_part(path: str, a: float, b: float, *, move: float = 0.0, cancel: Optional[threading.Event] = None, gentle: bool = True) -> List[Word]:
+    """The words said in a..b of a file, with ``move`` added to a's own time (a voices layer starts in the middle of its video)."""
+    a = max(0.0, a)
+    words, _lang = transcribe(path, cancel=cancel, gentle=gentle, start=a, length=max(0.1, b - a))
+    return [Word(w.text, round(w.start + a + move, 3), round(w.end + a + move, 3), w.sure) for w in words]
+
+
+def best_of(one: List[Word], two: List[Word], gap: float = 0.6) -> List[Word]:
+    """Two readings of the same sound (the whole sound, and its voices alone): stretch by stretch the one that is surer.
+    With loud music under the talk the voices alone read better; on an old or noisy film the splitter takes half of the
+    talk for noise, and the whole sound reads better. A stretch ends where both are silent for ``gap`` seconds."""
+    if not one or not two:
+        return list(one or two)
+    marks = sorted([(w.start, w.end) for w in one] + [(w.start, w.end) for w in two])
+    spans: List[List[float]] = []
+    for a, b in marks:
+        if spans and a - spans[-1][1] < gap:
+            spans[-1][1] = max(spans[-1][1], b)
+        else:
+            spans.append([a, b])
+    out: List[Word] = []
+    for a, b in spans:
+        x, y = ([w for w in ws if a <= w.start <= b] for ws in (one, two))
+        out += max((x, y), key=lambda ws: sum(w.sure - 0.3 for w in ws))          # (a guessed word counts against its reading)
+    return out

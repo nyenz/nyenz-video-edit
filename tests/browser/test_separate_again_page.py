@@ -34,6 +34,8 @@ def sep_movie(live, movie, tmp_path_factory):
         del sp.model_ready
     else:
         sp.model_ready = was[1]
+    import shutil                                       # the same film is used by other tests, which expect it not separated
+    shutil.rmtree(folder.parent, ignore_errors=True)
 
 
 def test_pull_effects_out_of_music_then_listen_go_back_and_again(live, page, sep_movie):

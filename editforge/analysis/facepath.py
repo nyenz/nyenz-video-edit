@@ -269,6 +269,19 @@ def build_path(samples: Sequence[Tuple[float, Sequence[Face]]], mode: str, speec
 
 # ---------------------------------------------------------------------------- detection (OpenCV)
 
+def _head_boxes(found: Sequence[Any], w: int, h: int) -> List[Tuple[float, float, float, float]]:
+    """The finder's boxes hug the face (taller than wide); the rest of the app counts on a square round the head."""
+    out = []
+    for x, y, bw, bh in found:
+        side = max(float(bw), float(bh))
+        cx, cy = float(x) + float(bw) / 2, float(y) + float(bh) / 2
+        x0, y0 = max(0.0, cx - side / 2), max(0.0, cy - side / 2)
+        x1, y1 = min(float(w), cx + side / 2), min(float(h), cy + side / 2)
+        if x1 - x0 > 2 and y1 - y0 > 2:
+            out.append((x0, y0, x1 - x0, y1 - y0))
+    return out
+
+
 def detect_faces(path: str, start: float, end: float, src_w: int, src_h: int, sample_fps: float = 4.0, width: int = 320,
                  cancel: Optional[threading.Event] = None) -> List[Tuple[float, List[Face]]]:
     """Look for faces several times a second. Reads one small grey frame at a time (memory stays flat)."""
@@ -278,22 +291,22 @@ def detect_faces(path: str, start: float, end: float, src_w: int, src_h: int, sa
     except Exception:
         raise FeatureUnavailable("Face tracking is switched off because the free 'opencv-python-headless' add-on is not installed.",
                                  "Install it with:  pip install 'opencv-python-headless<5'   -- or use  reframe 9:16 mode=center")
-    if not hasattr(cv2, "CascadeClassifier"):
-        raise FeatureUnavailable("Face tracking does not work with OpenCV 5, which is what is installed.",
-                                 "Install the older one with:  pip install \"opencv-python-headless<5\"   -- or use  reframe 9:16 mode=center")
-    # The smallest face looked for: 1/14 of the width for the quick 320 copy, but never more than 24 pixels,
-    # so the finer 640 copy really does find the small faces of a wide shot.
-    min_face = max(18, min(width // 14, 24))
-    cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+    from .faces import FACE_MODEL, opencv_available
+    if not opencv_available():
+        raise FeatureUnavailable("Face tracking is switched off because this OpenCV is too old, or a file of the app is missing.",
+                                 "Install the app again, or use  reframe 9:16 mode=center")
+    # Faces from about 10 pixels wide are found, in the quick 320 copy too.
+    min_face = 10
     w = width - width % 2
     h = max(2, int(round(w * src_h / src_w / 2)) * 2)
     cmd = [get_tools().ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-ss", f"{start:.3f}", "-t", f"{max(0.1, end - start):.3f}",
-           "-i", path, "-an", "-vf", f"fps={sample_fps},scale={w}:{h},format=gray", "-f", "rawvideo", "-pix_fmt", "gray", "-"]
+           "-i", path, "-an", "-vf", f"fps={sample_fps},scale={w}:{h}", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
     out: List[Tuple[float, List[Face]]] = []
     prev = None
     n = 0
-    size = w * h
+    size = w * h * 3
+    det = cv2.FaceDetectorYN.create(str(FACE_MODEL), "", (w, h), 0.7, 0.3, 50)
     assert proc.stdout is not None
     try:
         while True:
@@ -302,8 +315,10 @@ def detect_faces(path: str, start: float, end: float, src_w: int, src_h: int, sa
             buf = proc.stdout.read(size)
             if len(buf) < size:
                 break
-            gray = np.frombuffer(buf, dtype=np.uint8).reshape(h, w)
-            boxes = cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(min_face, min_face))
+            pic = np.frombuffer(buf, dtype=np.uint8).reshape(h, w, 3)
+            gray = cv2.cvtColor(pic, cv2.COLOR_BGR2GRAY)
+            _, got = det.detect(pic)
+            boxes = _head_boxes([f[:4] for f in (got if got is not None else []) if f[2] >= min_face], w, h)
             faces: List[Face] = []
             for (x, y, bw, bh) in boxes:
                 mouth = 0.0

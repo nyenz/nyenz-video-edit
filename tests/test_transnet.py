@@ -30,6 +30,13 @@ class _Echo:
         return [v.reshape(1, 100, 1), v.reshape(1, 100, 1)]
 
 
+
+@pytest.fixture(autouse=True)
+def _look_at_every_window(monkeypatch):
+    """The made-up frames here are plain; the rule that skips calm windows has its own test."""
+    monkeypatch.setattr(transnet, "CALM", (-1.0, -1.0))
+
+
 @pytest.fixture()
 def echo(monkeypatch):
     monkeypatch.setattr(transnet, "_session", lambda path: _Echo())

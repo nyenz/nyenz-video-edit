@@ -25,7 +25,7 @@ from ..core.model import ImageOverlay, JoinSpec, Segment, TextOverlay, Timeline
 from ..planner.captions import ass_events, ass_header
 from ..version import __version__
 from .encoders import video_encoder_args
-from .filters import Graph, Item, ItemBuilder, drawtext_filter, image_filters, samples_at
+from .filters import cut_edges, Graph, Item, ItemBuilder, drawtext_filter, image_filters, samples_at
 
 
 @dataclass
@@ -149,6 +149,7 @@ def piece_key(job: PieceJob, ctx: RenderContext) -> str:
         cap = [asdict(tl.captions) | {"lines": None}, cap]
     spec = {
         "v": __version__, "src": ctx.src_fp, "kind": job.kind, "items": [_item_spec(i) for i in job.items],
+        "edges": [cut_edges(tl, i) for i in job.items],
         "join": asdict(job.join) if job.join else None, "g0": job.g0, "g1": job.g1, "copy": job.copy_range,
         "out": tl.output.to_dict(), "enc": ctx.encoder, "sr": ctx.sr, "layout": ctx.layout,
         "va": [ctx.has_video_out, ctx.has_audio_out], "texts": [asdict(t) for t in texts], "images": [asdict(i) for i in images],
@@ -235,7 +236,9 @@ def build_piece_command(job: PieceJob, ctx: RenderContext) -> BuiltCommand:
                      "-f", "wav", job.audio_name + ".part"]
         outputs.append((job.audio_name + ".part", job.audio_name))
     files[gname] = g.text()
-    return BuiltCommand(["-y", "-filter_threads", "1", "-filter_complex_threads", "1"] + args + fargs + out_args, files, outputs)
+    # The picture work uses the worker's share of the processor too (slices of one picture: the result is exactly the same).
+    ft = str(max(1, min(4, ctx.threads)))
+    return BuiltCommand(["-y", "-filter_threads", ft, "-filter_complex_threads", ft] + args + fargs + out_args, files, outputs)
 
 
 def _piece_overlays(g: Graph, cur: str, job: PieceJob, ctx: RenderContext, args: List[str], files: Dict[str, str], n_inputs: int) -> str:

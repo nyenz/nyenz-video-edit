@@ -191,6 +191,8 @@ def estimate_worker_mb(out_w: int, out_h: int, src_w: int, src_h: int, threads: 
         refs, bf, la = x264_tuning(out_w, out_h, preset)
         enc = px * 4.0e-6 * (refs + bf + la + threads + 1)
     dec = (2.7 + max(1, src_w) * max(1, src_h) * 7.4e-6) * inputs
+    if px > 1920 * 1080 * 1.05:              # each clip of a piece keeps some big pictures ready (measured on 4K shorts)
+        dec += _frame_mb(out_w, out_h) * 9 * inputs
     filt = _frame_mb(out_w, out_h) * 6
     return FFMPEG_BASE_MB + enc + dec + filt
 

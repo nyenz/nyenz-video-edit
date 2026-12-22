@@ -69,6 +69,24 @@ def _session(path: Path) -> Any:
         return s
 
 
+CALM = (14.0, 8.0)          # a window calmer than this in either way holds no shot change (see still_window)
+
+
+def still_window(frames: Any) -> bool:
+    """Can this window hold no shot change at all? Any change of shot, hard or soft, changes both the picture (over 8 frames) and
+    its broad patches of colour (over 6 frames). On 441 windows of three films, every window where the network saw even a
+    10 % chance had at least 35 and 23 (of 255); a calm window is one below 14 or 8. About a third of a film is that calm."""
+    import numpy as np
+    z = frames[PAD - 10:PAD + STEP + 10].astype(np.int16)
+    n = len(z)
+    if n < WIN - 2 * PAD + 20:
+        return False
+    if float(np.abs(z[8:] - z[:-8]).mean((1, 2, 3)).max()) < CALM[0]:
+        return True
+    patches = z[:, :24].reshape(n, 4, 6, 6, 8, 3).mean((2, 4))
+    return float(np.abs(patches[6:] - patches[:-6]).mean((1, 2, 3)).max()) < CALM[1]
+
+
 class Streamer:
     """Runs the network while the frames arrive: push() blocks of (n, 27, 48, 3) uint8 frames, finish() gives the chance of a
     change at every frame. Only the current window (at most 100 + one block of frames) is kept in memory."""
@@ -82,12 +100,18 @@ class Streamer:
         self.single = outs.index("single") if "single" in outs else 0
         self.buf = None
         self.out: List[Any] = []
+        self.skipped = 0                                              # windows where nothing changed (answered without the network)
         self.count = 0
         self._thread: Optional[threading.Thread] = None
         self._error: Optional[BaseException] = None
 
     def _run(self) -> None:
         np = self.np
+        if still_window(self.buf[:WIN]):                              # nothing changes here: the network need not look
+            self.out.append(np.zeros(STEP, dtype=np.float32))
+            self.skipped += 1
+            self.buf = self.buf[STEP:]
+            return
         x = self.buf[:WIN].astype(np.float32)[None]                   # [1, 100, 27, 48, 3], 0..255
         y = self.sess.run(None, {self.inp: x})[self.single]
         self.out.append(np.asarray(y, dtype=np.float32).reshape(-1)[PAD:PAD + STEP])

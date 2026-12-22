@@ -24,7 +24,7 @@ import traceback
 import urllib.request
 import webbrowser
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Callable, List, Optional, Tuple
 
 from .core.cache import home_dir
 from .version import __version__
@@ -281,6 +281,44 @@ def _say(line: str) -> None:
             fh.write(line + "\n")
 
 
+def check_readers() -> List[Tuple[bool, str]]:
+    """Every AI reader is really run once on a little sound or a picture (being able to load is not enough: speech to text once
+    loaded fine and then failed on every file, because a part it uses had changed)."""
+    out: List[Tuple[bool, str]] = []
+
+    def run(name: str, fn: Callable[[], Any]) -> None:
+        t = time.perf_counter()
+        try:
+            got = fn()
+            out.append((bool(got), f"{name} ({time.perf_counter() - t:.1f} s)" if got else f"{name}: gave no answer"))
+        except Exception as exc:  # noqa: BLE001 - this is what the check is for
+            out.append((False, f"{name}: {type(exc).__name__}: {str(exc)[:160]}"))
+    try:
+        import numpy as np
+        import onnxruntime  # noqa: F401
+    except Exception:  # noqa: BLE001 - a copy without the add-ons: said above
+        return out
+    from .analysis import hear, meaning, onscreen, speech, talk, transnet, whois, speaker
+    from . import modelpack
+    sample = str(Path(__file__).resolve().parent / "models" / "selftest_speech.flac")
+    run("hears speech", lambda: max(talk.Listener().probs(talk.read_audio(sample, 0, 6))) > 0.8)
+    run("names sounds", lambda: max(hear.listen(sample, 0, 6).groups["talk"]) > 0.5)
+    run("weighs lines", lambda: len(meaning.weigh(["Where is the captain?", "He is on the ship with the prisoner."]) or []) == 2)
+    try:
+        import cv2  # noqa: F401
+        pic = np.zeros((360, 640, 3), np.uint8)
+        run("sees what is on screen", lambda: abs(sum(onscreen.judge([pic])[0]["groups"].values()) - 1) < 0.02)
+        run("reads faces", lambda: whois.available() and whois.read_face(np.full((200, 200, 3), 120, np.uint8), [(70, 80), (130, 80), (100, 110), (78, 140), (122, 140)])[0] is not None)
+        run("sees who talks", lambda: speaker.available() and len(speaker._sessions()) == 3)
+    except ImportError:
+        pass
+    if transnet.available():
+        run("finds shot changes", lambda: len(transnet._session(transnet.model_file()).get_outputs()) >= 1)
+    if speech.whisper_available() and modelpack.local_whisper():
+        run("writes down speech", lambda: "dublin" in " ".join(w.text for w in speech.transcribe(sample)[0]).lower())
+    return out
+
+
 def selftest() -> int:
     """Check the parts of the app: FFmpeg, the web server, the page, the optional add-ons."""
     ok = True
@@ -333,7 +371,7 @@ def selftest() -> int:
     t = time.perf_counter()
     try:
         import cv2  # noqa: F401
-        say(hasattr(cv2, "CascadeClassifier"), f"face tracking add-on (loads in {time.perf_counter() - t:.2f} s, only when used)")
+        say(hasattr(cv2, "FaceDetectorYN"), f"face tracking add-on (loads in {time.perf_counter() - t:.2f} s, only when used)")
     except Exception as exc:  # noqa: BLE001
         _say("INFO face tracking add-on not included: " + str(exc))
     t = time.perf_counter()
@@ -348,6 +386,8 @@ def selftest() -> int:
         _say(f"OK   sound-splitting add-on (loads in {time.perf_counter() - t:.2f} s, only when used)")
     except Exception as exc:  # noqa: BLE001
         _say("INFO sound-splitting add-on not included: " + str(exc))
+    for good, what in check_readers():
+        say(good, what)
     _say("ALL OK" if ok else "SOME CHECKS FAILED")
     return 0 if ok else 1
 

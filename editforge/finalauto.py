@@ -28,6 +28,7 @@ import copy
 import json
 import math
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -53,7 +54,7 @@ DEFAULTS: Dict[str, Any] = {
     # cuts on the song's beat: how far a cut may move (seconds)
     "beats": True, "beat_reach": 0.25,
     # captions: small and clean, under the strip
-    "captions": True, "caption_style": "plain", "caption_size": "small", "caption_height": 9.0,
+    "captions": True, "caption_style": "plain", "caption_size": "medium", "caption_height": 9.0,
     # look: lift dark shots, even out brightness from shot to shot
     "lift_dark": True, "even_look": True,
 }
@@ -310,22 +311,70 @@ def letterbox(path: str, a: float, b: float) -> float:
     return max(0.3, min(1.0, max(hs) / info.height))
 
 
-def to_srt(lines: Sequence[Any]) -> str:
+def to_srt(cues: Sequence[Tuple[float, float, str]]) -> str:
     def ts(t: float) -> str:
-        t = max(0.0, t)
-        return f"{int(t // 3600):02d}:{int(t % 3600 // 60):02d}:{int(t % 60):02d},{int(round((t % 1) * 1000)) % 1000:03d}"
+        ms = int(round(max(0.0, t) * 1000))
+        return f"{ms // 3600000:02d}:{ms % 3600000 // 60000:02d}:{ms % 60000 // 1000:02d},{ms % 1000:03d}"
+    return "\n".join(f"{i}\n{ts(a)} --> {ts(b)}\n{t}\n" for i, (a, b, t) in enumerate((c for c in cues if c[1] > c[0] and c[2]), 1))
+
+
+def level(path: str, spans: Sequence[Tuple[float, float]], shift: float = 0.0) -> float:
+    """How loud (dB) a sound file is over some spans (its time = the span's time - shift). -90: silent."""
+    import numpy as np
+    from .analysis import talk
+    sq, n = 0.0, 0
+    for a, b in spans:
+        x = talk.read_audio(path, max(0.0, a - shift), b - a).astype(np.float64)
+        sq += float((x ** 2).sum())
+        n += len(x)
+    return 10 * math.log10(max(1e-9, sq / n)) if n else -90.0
+
+
+def balance(voices: float, others: Sequence[float], want: float = 9.0) -> Tuple[float, float]:
+    """(how far the voices stand above the rest, what the music and song must be multiplied by so they stand ``want`` dB
+    above it: never under a third of what you chose). Levels in dB, as they will be mixed."""
+    rest = 10 * math.log10(max(1e-9, sum(10 ** (v / 10) for v in others)))
+    gap = voices - rest
+    if voices < -60 or rest < -60 or gap >= want:
+        return gap, 1.0
+    return gap, max(0.34, 10 ** ((gap - want) / 20))
+
+
+def inspect(path: str, seconds: float) -> List[str]:
+    """What is wrong with a finished video, by looking and listening to all of it (FFmpeg's own checks): black or frozen
+    stretches, silent holes, the wrong loudness, sound and picture of different length. Empty: nothing."""
+    from .core.ffmpeg import get_tools
+    from .core.media import probe_media
+    info = probe_media(path)
+    cmd = [get_tools().ffmpeg, "-nostdin", "-hide_banner", "-i", path]
+    if info.has_video:
+        cmd += ["-vf", "scale=-2:240,blackdetect=d=0.25:pix_th=0.05,freezedetect=n=0.001:d=2.5"]
+    if info.has_audio:
+        cmd += ["-af", "silencedetect=n=-48dB:d=1.5,ebur128=peak=true"]
+    log = subprocess.run(cmd + ["-f", "null", "-"], capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL, timeout=1800).stderr
     out = []
-    for i, l in enumerate(lines, 1):
-        if l.end > l.start:
-            out.append(f"{i}\n{ts(l.start)} --> {ts(l.end)}\n{l.text}\n")
-    return "\n".join(out)
+    m = lambda t: f"{int(float(t) // 60)}:{int(float(t) % 60):02d}"
+    for a, d in re.findall(r"black_start:([\d.]+).*?black_duration:([\d.]+)", log)[:3]:
+        out.append(f"black picture at {m(a)} for {float(d):.1f} s")
+    for a in re.findall(r"freeze_start: ([\d.]+)", log)[:3]:
+        out.append(f"the picture stands still at {m(a)}")
+    for a in re.findall(r"silence_start: (-?[\d.]+)", log)[:3]:
+        if float(a) < seconds - 1.6:
+            out.append(f"silence at {m(max(0.0, float(a)))}")
+    loud = re.findall(r"I:\s+(-?[\d.]+) LUFS", log)
+    if loud and info.has_audio and not -16.5 <= float(loud[-1]) <= -11.5:
+        out.append(f"loudness {float(loud[-1]):.1f} LUFS (YouTube wants about -14)")
+    if abs(info.duration - seconds) > 0.6:
+        out.append(f"it is {info.duration:.1f} s long instead of {seconds:.1f} s")
+    return out
 
 
-STEPS = (("load", "Load the approved version", 0.01), ("picture", "Picture check", 0.08), ("subjects", "Find who to follow", 0.25),
-         ("track", "Tracking", 0.02), ("framing", "Make sense: framing", 0.02), ("cuts", "Make sense: across cuts", 0.01),
-         ("layout", "Layout", 0.01), ("look", "Look", 0.01), ("captions", "Captions", 0.08), ("sound", "Sound", 0.2),
-         ("song", "Your song", 0.05), ("beats", "Cuts on the beat", 0.02), ("mix", "Mix and loudness", 0.01),
-         ("check", "Viewer check", 0.01), ("preview", "Quick preview", 0.22))
+STEPS = (("load", "Load the approved version", 0.01), ("copy", "Read its pictures", 0.03), ("picture", "Picture check", 0.03),
+         ("subjects", "Find who to follow", 0.08), ("talkers", "Who is talking", 0.08), ("track", "The camera: still, pan, follow", 0.01),
+         ("framing", "Make sense: framing", 0.01), ("cuts", "Make sense: across cuts", 0.01), ("layout", "Layout", 0.01), ("look", "Look", 0.01),
+         ("sound", "Voices, music and effects apart", 0.45), ("captions", "Captions", 0.06), ("song", "Your song", 0.03),
+         ("beats", "Cuts on the beat", 0.02), ("balance", "Make sense: the voices stand out", 0.02), ("mix", "Mix and loudness", 0.01),
+         ("check", "Viewer check", 0.01), ("preview", "Quick preview", 0.2), ("inspect", "Watch the preview for mistakes", 0.03))
 
 
 # ------------------------------------------------------------------------------------------------ the work
@@ -379,13 +428,13 @@ class FinalMaker:
         if not any(vid in (s.get("versions") or []) for s in d.get("shorts") or []):
             raise EditForgeError("That version is not part of this automation.", "")
         cur = self._get(rid, vid)
-        if cur.get("state") in ("running", "rendering"):
+        if cur.get("state") in ("running", "waiting"):
             raise EditForgeError("This one is already being made.", "Wait for it, or press Stop.")
         if song:
             self.state.resolve_input(song)
         dflt = self.defaults.current()
-        rec = {"state": "running", "song": song or "", "part": list(part)[:2] if part else None, "defaults": dflt, "error": "",
-               "started": time.time(), "steps": [{"key": k, "name": n, "weight": w, "state": "waiting", "progress": 0.0, "note": ""} for k, n, w in STEPS],
+        rec = {"state": "waiting", "song": song or "", "part": list(part)[:2] if part else None, "defaults": dflt, "error": "",
+               "started": 0, "steps": [{"key": k, "name": n, "weight": w, "state": "waiting", "progress": 0.0, "note": ""} for k, n, w in STEPS],
                "project": cur.get("project") or "", "preview": "", "render": "", "checks": []}
         self._put(rid, vid, **rec)
         ev = threading.Event()
@@ -398,7 +447,7 @@ class FinalMaker:
         if ev:
             ev.set()
         rec = self._get(rid, vid)
-        if rec.get("state") == "running":
+        if rec.get("state") in ("running", "waiting"):
             rec = self._put(rid, vid, state="stopped", error="Stopped by you.")
         return rec
 
@@ -422,6 +471,14 @@ class FinalMaker:
         return f, (None if f < 0.03 or spent < 4 else max(0.0, spent * (1 - f) / f))
 
     def _run(self, rid: str, vid: str, cancel: threading.Event) -> None:
+        with self.runs._lock:                             # one automation at a time: each uses the whole computer
+            if not cancel.is_set():
+                self._put(rid, vid, state="running", started=time.time())
+                self._run_now(rid, vid, cancel)
+        if self._cancel.get(rid + vid) is cancel:
+            self._cancel.pop(rid + vid, None)
+
+    def _run_now(self, rid: str, vid: str, cancel: threading.Event) -> None:
         try:
             self._work(rid, vid, cancel)
             if not cancel.is_set():
@@ -435,22 +492,37 @@ class FinalMaker:
             self._step(rid, vid, cur, state="failed", note=msg[:300])
             self._put(rid, vid, state="failed", error=msg, ended=time.time(),
                       **({} if isinstance(exc, EditForgeError) else {"trace": traceback.format_exc()[-2000:]}))
-        finally:
-            self._cancel.pop(rid + vid, None)
+
+    def _to_trash(self, pid: str) -> None:
+        from .core.cache import atomic_write_json
+        st = self.state
+        try:
+            with st._task_lock:
+                p = st.load_project(pid)
+                if not p.get("trashed"):
+                    p["trashed"] = time.time()
+                    p.pop("auto", None)
+                    atomic_write_json(st.project_path(pid), p)
+        except EditForgeError:
+            pass
 
     def _check(self, cancel: threading.Event) -> None:
         if cancel.is_set():
             raise EditForgeError("Stopped.", "")
 
     def _work(self, rid: str, vid: str, cancel: threading.Event) -> None:
-        import numpy as np
-        from . import automation as A
-        from .analysis import shots, story, talk, words as words_mod, subjects as SU
+        try:
+            self._work_inside(rid, vid, cancel)
+        finally:
+            shutil.rmtree(self.runs.folder / "work" / f"final-{vid}", ignore_errors=True)
+
+    def _work_inside(self, rid: str, vid: str, cancel: threading.Event) -> None:
+        from . import automation as A, autoread as R
+        from .analysis import camera, scan, speaker as speaker_mod, talk, words as words_mod, subjects as SU
         from .core.media import probe_media
         st = self.state
         rec = self._get(rid, vid)
         D = clean_defaults(rec.get("defaults"))
-        run = self.runs.load(rid)
 
         # 1. load: the approved version, as a Final project (made once; a new run starts it again from the version)
         self._step(rid, vid, "load", state="running")
@@ -463,21 +535,26 @@ class FinalMaker:
         pieces = [p for p in proj["pieces"] if not p["off"]]
         if not pieces:
             raise EditForgeError("This version has no sections left.", "Open it in Edit.")
-        pid = rec.get("project")
-        if pid:
-            try:
-                st.load_project(pid)
-            except EditForgeError:
-                pid = ""
+        before = rec.get("project")                        # made before (and maybe changed by you): it goes to the trash, never over it
         name = f"{ver.get('name') or 'Short'} - Final"[:80]
         a0, b0 = min(p["start"] for p in pieces), max(p["end"] for p in pieces)
         self._step(rid, vid, "load", state="done", progress=1.0, note=f"{len(pieces)} sections, {round(sum((p['end'] - p['start']) / p['speed'] for p in pieces), 1)} s.")
         self._check(cancel)
 
+        # 1b. a small working copy of the part it uses: every picture step looks at that (a 4K movie is read once)
+        self._step(rid, vid, "copy", state="running")
+        tick = self._tick(rid, vid, "copy")
+        folder = self.runs.folder / "work" / f"final-{vid}"
+        work = scan.work_copy(src, a0, b0, folder / "part.mp4", cancel, tick)
+        off = work.offset
+        self._step(rid, vid, "copy", state="done", progress=1.0, note=f"{round(b0 - a0)} s of the movie, read once for every step that looks.")
+        self._check(cancel)
+
         # 2. picture check: black / flash frames at the cuts, black bars, dark shots
         self._step(rid, vid, "picture", state="running")
         tick = self._tick(rid, vid, "picture")
-        feats = A.read_part(src, a0, b0 - a0, cancel, lambda s: tick(0.8 * s / max(0.1, b0 - a0)))
+        raw = A.read_part(work.path, a0 - off, b0 - a0, cancel, lambda s: tick(0.8 * s / max(0.1, b0 - a0)))
+        feats = A.PartFeatures(raw.fps, raw.thumbs, raw.hist, a0) if raw is not None else None
         bright = lambda x, y: float(feats.thumbs[feats.at(x):max(feats.at(x) + 1, feats.at(y))].mean()) / 255.0 if feats is not None else 0.5
         trimmed = 0
         for p in pieces:                                   # a black or flash frame right at a cut: the cut moves past it
@@ -493,7 +570,7 @@ class FinalMaker:
                     else:
                         p["end"] = round(p["end"] - 1 / 12, 4)
                     trimmed += 1
-        real = letterbox(src, a0, b0)
+        real = letterbox(work.path, a0 - off, b0 - off)
         levels = [bright(p["start"], p["end"]) for p in pieces]
         tick(1.0)
         dark = sum(1 for v in levels if v < 0.2)
@@ -503,24 +580,55 @@ class FinalMaker:
                         + (f"{dark} dark shot(s)." if dark else ""))
         self._check(cancel)
 
-        # 3. find who to follow
+        # 3. find who to follow: people and things, a few times a second
         self._step(rid, vid, "subjects", state="running")
         tick = self._tick(rid, vid, "subjects")
         samples: Dict[float, Any] = {}
+        said = ""
         if D["track"]:
             try:
                 if not SU.ready(st.home):
                     SU.download(st.home, lambda f: tick(0.2 * f))
-                samples = SU.Finder(st.home / "subjects", st.home).find(src, st.fingerprint(src), [(p["start"], p["end"]) for p in pieces],
-                                                                         info.width, info.height, progress=lambda f: tick(0.2 + 0.8 * f), cancel=cancel)
-            except EditForgeError:
-                raise
+                got = SU.Finder(st.home / "subjects", st.home).find(work.path, f"{st.fingerprint(src)}-w{int(off * 1000)}",
+                                                                   [(p["start"] - off, p["end"] - off) for p in pieces], info.width, info.height,
+                                                                   progress=lambda f: tick(0.2 + 0.8 * f), cancel=cancel)
+                samples = {round(t + off, 4): v for t, v in got.items()}
             except Exception as exc:  # noqa: BLE001 - no model, no internet: the middle is shown, and said so
-                samples = {}
-                self._step(rid, vid, "subjects", note="The person finder could not run (" + str(exc)[:80] + "): the middle is shown.")
+                self._check(cancel)
+                said = "The person finder could not run (" + (getattr(exc, "message", None) or str(exc))[:80] + "). "
         found = sum(1 for p in pieces if any(p["start"] - 0.4 <= t <= p["end"] + 0.4 and samples[t] for t in samples))
-        self._step(rid, vid, "subjects", state="done", progress=1.0,
-                   note=(f"Someone or something to follow in {found} of {len(pieces)} sections." if D["track"] else "Tracking is off in your defaults."))
+        self._step(rid, vid, "subjects", state="done", progress=1.0, warn=bool(said),
+                   note=said + (f"Someone or something to follow in {found} of {len(pieces)} sections." if D["track"] else "Tracking is off in your defaults."))
+        self._check(cancel)
+
+        # 3b. who is talking: lips against the voices (alone, when the sound was split in Edit)
+        self._step(rid, vid, "talkers", state="running")
+        tick = self._tick(rid, vid, "talkers")
+        talkers: Dict[int, Any] = {}
+        said = ""
+        if D["track"] and info.has_audio:
+            try:
+                if speaker_mod.available():
+                    hit = st.splitter.store.find(st.fingerprint(src), a0, b0)
+                    sound, zero = (hit["files"]["voices"], float(hit["start"])) if hit else (src, 0.0)
+                    lis = talk.Listener()
+                    for k, p in enumerate(pieces):
+                        self._check(cancel)
+                        if p["end"] - p["start"] >= 0.5:
+                            pr = lis.probs(talk.read_audio(sound, p["start"] - zero, p["end"] - p["start"]))
+                            if len(pr) and max(pr) > 0.5:
+                                tk = speaker_mod.find(work.path, p["start"] - off, p["end"] - off, [], cancel, sound=sound, sound_shift=off - zero)
+                                if tk is not None and any(v >= 0 for v in tk.talker):
+                                    tk.start += off
+                                    talkers[k] = tk
+                        tick((k + 1) / len(pieces))
+                else:
+                    said = "The face finder is not on this computer. "
+            except Exception as exc:  # noqa: BLE001 - said in the note
+                self._check(cancel)
+                said = "Who is talking could not run (" + (getattr(exc, "message", None) or str(exc))[:80] + "). "
+        self._step(rid, vid, "talkers", state="done", progress=1.0, warn=bool(said),
+                   note=said + f"Someone is seen talking in {len(talkers)} of {len(pieces)} sections.")
         self._check(cancel)
 
         # 4-7. tracking, framing, across cuts, layout
@@ -530,60 +638,34 @@ class FinalMaker:
                                          "mask": {"shape": "strip", "x": 0.5, "y": D["strip_y"], "w": 1.0, "h": D["strip"], "feather": D["feather"]}})
         shw = share(info.width, info.height, scale)
         lim = max(0.0, shw - 1)
+        # 4. the camera: one way of moving for each look (still, pan or follow); from face to face it cuts
         self._step(rid, vid, "track", state="running")
-        tracked = wide = middle = 0
-        paths: List[List[Tuple[float, float]]] = []
-        for p in pieces:
-            path = SU.range_path(samples, p["start"], p["end"], [], D["follow_who"], D["follow_feel"], D["follow_room"]) if samples else []
-            paths.append(path)
-        # who is talking: in a section where someone is seen talking, the window follows that face (not just "a person")
-        followed_talk = 0
-        try:
-            from .analysis import speaker as speaker_mod
-            if D["track"] and speaker_mod.available() and info.has_audio:
-                lis = talk.Listener()
-                for k, p in enumerate(pieces):
-                    if cancel.is_set():
-                        raise EditForgeError("Stopped.", "")
-                    pr = lis.probs(talk.read_audio(src, p["start"], p["end"] - p["start"]))
-                    if not len(pr) or max(pr) <= 0.5 or p["end"] - p["start"] < 0.6:
-                        continue
-                    tk = speaker_mod.find(src, p["start"], p["end"], [], cancel)
-                    if tk is None or tk.share(p["start"], p["end"]) < 0.25:
-                        continue
-                    pts, t, last = [], p["start"], None
-                    while t <= p["end"] + 1e-6:
-                        bx = tk.at(t)
-                        if bx is not None:
-                            last = bx[0] + bx[2] / 2
-                        if last is not None:
-                            pts.append((round(t, 3), last))
-                        t += 0.2
-                    if len(pts) >= 2:
-                        xs = [c for _t, c in pts]   # calm: a median over 1 s, so the window does not jump between faces
-                        sm = [sorted(xs[max(0, i - 2):i + 3])[len(xs[max(0, i - 2):i + 3]) // 2] for i in range(len(xs))]
-                        paths[k] = [(t_, c) for (t_, _c), c in zip(pts, sm)]
-                        if paths[k][0][0] > p["start"]:
-                            paths[k].insert(0, (p["start"], paths[k][0][1]))
-                        followed_talk += 1
-        except EditForgeError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - said in the note
-            self._step(rid, vid, "track", note="Who is talking could not run (" + str(exc)[:80] + ").")
+        plans: List[Tuple[List[Tuple[float, float]], List[str]]] = []
+        ways: Dict[str, int] = {}
+        for k, p in enumerate(pieces):
+            other = SU.range_path(samples, p["start"], p["end"], [], D["follow_who"], D["follow_feel"], D["follow_room"]) if samples else []
+            pts, how = camera.plan(p["start"], p["end"], 1.0 / shw, talkers.get(k), other) if D["track"] and lim > 0 else ([], [])
+            plans.append((pts, how))
+            for w in how:
+                ways[w] = ways.get(w, 0) + 1
+        jumps = sum(max(0, len(h) - 1) for _p, h in plans)
         self._step(rid, vid, "track", state="done", progress=1.0,
-                   note=f"{followed_talk} section(s) follow the face that is talking.")
+                   note=(f"{ways.get('still', 0)} looks held still, {ways.get('pan', 0)} smooth pans, {ways.get('follow', 0)} followed; "
+                         f"{len(talkers)} sections look at the face that is talking" + (f", {jumps} cuts from one face to another." if jumps else ".")) if ways else
+                   "The middle is shown.")
+
+        # 5. framing makes sense: two people who talk over each other are shown together, wider
         self._step(rid, vid, "framing", state="running")
-        for p, path in zip(pieces, paths):
+        tracked = wide = middle = 0
+        for k, (p, (path, how)) in enumerate(zip(pieces, plans)):
             own_scale = scale
-            # two or more people who do not fit side by side: wider (less zoom), centred between them
-            boxes = [bx for t in samples if p["start"] <= t <= p["end"] for bx in samples[t] if int(bx[4]) == SU.PERSON and (bx[3] - bx[1]) > 0.25]
-            if len(boxes) >= 2:
-                lo_x, hi_x = min(bx[0] for bx in boxes), max(bx[2] for bx in boxes)
-                spread = hi_x - lo_x
-                if spread * 1.1 > 1.0 / shw and spread < 0.95:
-                    want = max(1.0, 1.0 / (spread * 1.1))      # the canvas-width share that fits them
-                    own_scale = round(max(scale * want / shw, scale * 0.6, 1.0 / share(info.width, info.height, 1.0)), 4)
-                    path = [(p["start"], (lo_x + hi_x) / 2), (p["end"], (lo_x + hi_x) / 2)]
+            if len(how) >= 3 and k in talkers and (p["end"] - p["start"]) / len(how) < 1.6:      # back and forth too fast to cut between
+                xs = [c for _t, c in path]
+                spread = max(xs) - min(xs) + 0.5 / shw
+                if spread < 0.95:
+                    own_scale = round(max(1.0 / share(info.width, info.height, 1.0), scale * 0.62, scale * min(1.0, 1.0 / (spread * shw))), 4)
+                    mid = (max(xs) + min(xs)) / 2
+                    path = [(p["start"], mid), (p["end"], mid)]
                     wide += 1
             own_shw = share(info.width, info.height, own_scale)
             lm = max(0.0, own_shw - 1)
@@ -598,7 +680,7 @@ class FinalMaker:
                 middle += 1
             p["place"] = place
         self._step(rid, vid, "framing", state="done", progress=1.0,
-                   note=f"{tracked} sections tracked, {wide} shown wider so two people fit, {middle} with nothing to follow (the middle).")
+                   note=f"{tracked} sections framed on someone or something, {wide} shown wider so two people fit, {middle} with nothing to follow (the middle).")
         self._step(rid, vid, "cuts", state="running")
         held = 0
         for prev, p in zip(pieces, pieces[1:]):            # the same shot going on, or a cut inside one scene: no small jump
@@ -637,26 +719,7 @@ class FinalMaker:
         self._step(rid, vid, "look", state="done", progress=1.0, note=f"{lifted} dark shot(s) lifted, {evened} evened out.")
         self._check(cancel)
 
-        # 9. captions: the words said, small and clean, under the strip
-        self._step(rid, vid, "captions", state="running")
-        cap_id, cap_note = "off", "Captions are off in your defaults."
-        if D["captions"]:
-            movie, parts = self.runs._origin(ver["source"])
-            lines, how = words_mod.get_lines(src, a0, b0, movie=movie, parts=parts, cache_dir=self.runs.folder / "cache",
-                                             whisper=A._whisper(cancel), fingerprint=st.fingerprint)
-            kept_lines = [l for l in lines if any(l.start < p["end"] and l.end > p["start"] for p in pieces)]
-            if kept_lines:
-                f = self.runs.folder / "captions" / f"{vid}.srt"
-                f.parent.mkdir(parents=True, exist_ok=True)
-                f.write_text(to_srt(kept_lines), encoding="utf-8")
-                cap_id = st.link_file(str(f))
-                cap_note = f"{len(kept_lines)} lines ({how})."
-            else:
-                cap_note = "No words were found (no subtitles, no speech to text): no captions."
-        self._step(rid, vid, "captions", state="done", progress=1.0, note=cap_note)
-        self._check(cancel)
-
-        # 10. sound: split, clean voices, your levels
+        # 9. sound: split, clean voices, your levels
         self._step(rid, vid, "sound", state="running")
         tick = self._tick(rid, vid, "sound")
         split_id, sound_note = "", ""
@@ -683,6 +746,38 @@ class FinalMaker:
                    note=sound_note + (f"Split into voices, music, effects: voices {int(D['voices'] * 100)} %, effects {int(D['effects'] * 100)} %, "
                                       f"the movie's music {int(D['movie_music'] * 100)} %; voices cleaned ({D['noise']} noise removal)." if split_id else
                                       ("No sound." if not info.has_audio else "")))
+        self._check(cancel)
+
+        # 10. captions: the words said, small and clean, under the strip (heard in the voices alone when the sound was split)
+        self._step(rid, vid, "captions", state="running")
+        cap_id, cap_note, cap_warn = "off", "Captions are off in your defaults.", False
+        if D["captions"]:
+            movie, parts = self.runs._origin(ver["source"])
+            hit = st.splitter.store.find(st.fingerprint(src), a0, b0)
+            q = {"stems": {"start": float(hit["start"]), "files": hit["files"]}} if hit else {}
+            lines, how, bad = [], "", ""
+            try:
+                lines, how = words_mod.get_lines(src, a0, b0, movie=movie, parts=parts, cache_dir=self.runs.folder / "cache",
+                                                 whisper=R.whisper_for(q, cancel), fingerprint=st.fingerprint)
+            except Exception as exc:  # noqa: BLE001 - said in the note
+                self._check(cancel)
+                bad = (getattr(exc, "message", None) or str(exc))[:120]
+            kept_lines = [l for l in lines if any(min(l.end, p["end"]) - max(l.start, p["start"]) > 0.5 * (l.end - l.start) for p in pieces)]
+            cues = [c for l in kept_lines for c in words_mod.chunks(l)]
+            if cues:
+                f = self.runs.folder / "captions" / f"{vid}.srt"
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_text(to_srt(cues), encoding="utf-8")
+                cap_id = st.link_file(str(f))
+                cap_note = f"{len(kept_lines)} lines ({how}), shown a few words at a time."
+            else:
+                from .analysis.speech import whisper_available
+                deaf = not bad and not whisper_available()           # never called "nothing is said"
+                cap_note = (f"The words could not be read ({bad}): no captions." if bad else
+                            "Speech to text is not on this computer and the movie has no subtitles: no captions." if deaf else
+                            "Nothing understandable is said: no captions.")
+                cap_warn = bool(bad or deaf)
+        self._step(rid, vid, "captions", state="done", progress=1.0, note=cap_note, warn=cap_warn)
         self._check(cancel)
 
         total = sum((p["end"] - p["start"]) / p["speed"] for p in pieces)
@@ -732,6 +827,33 @@ class FinalMaker:
                          "No song: the cuts stay where they are." if not rec.get("song") else "Cuts on the beat are off in your defaults."))
         self._check(cancel)
 
+        # 12b. the voices stand out: measured while people talk, as it will be mixed
+        self._step(rid, vid, "balance", state="running")
+        less = 1.0
+        bal = "No split sound: nothing to weigh."
+        if split_id:
+            hit = st.splitter.store.resolve(split_id)
+            zero = float(hit["start"])
+            lis = talk.Listener()
+            spoken: List[Tuple[float, float]] = []
+            for p in pieces:
+                for x, y in R.speech_in(lis, hit["files"]["voices"], zero, p["start"], p["end"]):
+                    spoken.append((x, y))
+            db = lambda g: 20 * math.log10(max(1e-4, g))
+            if sum(y - x for x, y in spoken) >= 2.0:
+                v = level(hit["files"]["voices"], spoken, zero) + db(D["voices"])
+                rest = [level(hit["files"]["music"], spoken, zero) + db(D["movie_music"])]
+                if layers and rec.get("song"):
+                    a_ = float(layers[0]["start"])
+                    rest.append(level(st.resolve_input(rec["song"]), [(a_, a_ + 30.0)]) + db(D["song"]))
+                gap, less = balance(v, rest)
+                bal = (f"Voices stand {gap:.0f} dB above the music: clear." if less >= 0.999 else
+                       f"Voices stood only {gap:.0f} dB above the music, so the music was lowered to {round(less * 100)} % of your level.")
+            else:
+                bal = "Almost nobody talks: your levels are used."
+        self._step(rid, vid, "balance", state="done", progress=1.0, note=bal)
+        self._check(cancel)
+
         # 13. mix and loudness: everything into the Final project
         self._step(rid, vid, "mix", state="running")
         total = sum((p["end"] - p["start"]) / p["speed"] for p in pieces)
@@ -739,7 +861,7 @@ class FinalMaker:
             si = song_info(st.resolve_input(rec["song"]), total)
             a, b = (float(rec["part"][0]), float(rec["part"][1])) if rec.get("part") else tuple(si["suggest"])
             a, b = snap_part(si, max(0.0, a), min(si["duration"], b))
-            layers, _g, _h = song_layers(rec["song"], a, b, total, D, si)
+            layers, _g, _h = song_layers(rec["song"], a, b, total, dict(D, song=round(D["song"] * less, 3)), si)
         settings = dict(proj["settings"])
         settings.update({"frame": frame, "shape": "original", "follow_who": D["follow_who"], "follow_feel": D["follow_feel"],
                          "follow_room": D["follow_room"], "made_for": "youtube", "loudness_step": 0, "layers": layers,
@@ -747,15 +869,14 @@ class FinalMaker:
                          "caption_position": "bottom", "caption_height": D["caption_height"], "noise": D["noise"],
                          "voice_boost": D["voice_boost"], "duck": bool(D["duck"])})
         if split_id:
-            settings.update({"mix_split": split_id, "mix_voices": D["voices"], "mix_effects": D["effects"], "mix_music": D["movie_music"]})
-        new_pieces = []
-        for p in proj["pieces"]:
-            if p["off"]:
-                new_pieces.append(p)
+            settings.update({"mix_split": split_id, "mix_voices": D["voices"], "mix_effects": D["effects"], "mix_music": round(D["movie_music"] * less, 3)})
         body = {"name": name, "source": ver["source"], "pieces": [dict(p) for p in pieces], "settings": settings, "texts": ver.get("texts") or [],
                 "stage": "final", "parent": vid, "version": ver.get("version") or "", "auto_final": rid}
-        pid = st.save_project(pid or uuid.uuid4().hex[:12], body)["id"]
+        pid = st.save_project(uuid.uuid4().hex[:12], body)["id"]
+        self.runs._mark(pid, rid)
         self._put(rid, vid, project=pid)
+        if before:
+            self._to_trash(before)
         self._step(rid, vid, "mix", state="done", progress=1.0,
                    note=f"Loudness for YouTube (-14 LUFS, peaks under -1.5 dB). Song lowered while people talk: {'on' if D['duck'] else 'off'}.")
         self._check(cancel)
@@ -804,3 +925,14 @@ class FinalMaker:
                 raise EditForgeError("The preview could not be made: " + str(job.get("error") or job.get("message") or "")[:200], "Open it in Final to see why.")
             time.sleep(1.0)
         self._step(rid, vid, "preview", state="done", progress=1.0, note="Watch it, change anything in Final, then press Approve.")
+        self._check(cancel)
+
+        # 16. the preview is watched and listened to by the computer, from start to end
+        self._step(rid, vid, "inspect", state="running")
+        try:
+            wrong = inspect(str((st.store.get(jid) or {}).get("output_path") or ""), total)
+            say = "Nothing wrong: no black or frozen picture, no silent hole, the right loudness and length." if not wrong else "Look at: " + "; ".join(wrong) + "."
+        except Exception as exc:  # noqa: BLE001 - said in the note
+            wrong, say = [], "The preview could not be checked (" + (getattr(exc, "message", None) or str(exc))[:100] + ")."
+        self._put(rid, vid, checks=notes + wrong)
+        self._step(rid, vid, "inspect", state="done", progress=1.0, warn=bool(wrong), note=say)

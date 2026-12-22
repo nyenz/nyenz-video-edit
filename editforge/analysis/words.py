@@ -34,6 +34,7 @@ class Line:
     start: float
     end: float
     text: str
+    words: Any = None            # speech to text: every word with its own time [(text, start, end)]
 
     @property
     def question(self) -> bool:
@@ -120,21 +121,51 @@ def read_side(path: str) -> List[Line]:
     return [Line(round(a, 3), round(b, 3), clean(t)) for a, b, t in parse_cues(text) if clean(t)]
 
 
+def chunks(line: "Line", most: int = 6, wide: int = 32) -> List[Tuple[float, float, str]]:
+    """A line as short captions (at most ``most`` words, ``wide`` letters): with the words' own times when they are known,
+    else its time shared out by length. A caption never ends on a single left-over word."""
+    ws = [(str(t), float(x), float(y)) for t, x, y in line.words] if line.words else []
+    if not ws:
+        parts = line.text.split()
+        size = sum(len(p) + 1 for p in parts) or 1
+        t = line.start
+        for p in parts:
+            d = (line.end - line.start) * (len(p) + 1) / size
+            ws.append((p, t, t + d))
+            t += d
+    out: List[List[Tuple[str, float, float]]] = []
+    for w in ws:
+        cur = out[-1] if out else None
+        if cur is None or len(cur) >= most or sum(len(x[0]) + 1 for x in cur) + len(w[0]) > wide or w[1] - cur[-1][2] > 0.6 \
+                or (len(cur) >= 3 and re.search(r"[,;:.?!]$", cur[-1][0])):
+            out.append([w])
+        else:
+            cur.append(w)
+    if len(out) > 1 and len(out[-1]) == 1 and len(out[-2]) > 2 and out[-1][0][1] - out[-2][-1][2] <= 0.6:
+        out[-1].insert(0, out[-2].pop())
+    return [(round(c[0][1], 3), round(max(c[-1][2], c[0][1] + 0.2), 3), clean(" ".join(x[0] for x in c))) for c in out]
+
+
 def from_words(words: Sequence[Any]) -> List[Line]:
-    """Whisper's words joined into lines: a line ends at . ? ! or a pause of 0.7 s."""
-    lines: List[Line] = []
+    """Whisper's words joined into lines: a line ends at . ? ! or a pause of 0.7 s (0.25 s in a very long one)."""
+    groups: List[List[Any]] = []
     cur: List[Any] = []
     for w in words:
-        if cur and (w.start - cur[-1].end > 0.7):
-            lines.append(Line(cur[0].start, cur[-1].end, " ".join(x.text for x in cur)))
+        if cur and (w.start - cur[-1].end > 0.7 or w.start - cur[0].start > 9.0 and w.start - cur[-1].end > 0.25):
+            groups.append(cur)
             cur = []
         cur.append(w)
         if re.search(r"[.?!]['\"]?$", w.text):
-            lines.append(Line(cur[0].start, cur[-1].end, " ".join(x.text for x in cur)))
+            groups.append(cur)
             cur = []
     if cur:
-        lines.append(Line(cur[0].start, cur[-1].end, " ".join(x.text for x in cur)))
-    return [Line(round(l.start, 3), round(l.end, 3), clean(l.text)) for l in lines if clean(l.text)]
+        groups.append(cur)
+    out = []
+    for g in groups:
+        text = clean(" ".join(x.text for x in g))
+        if text:
+            out.append(Line(round(g[0].start, 3), round(g[-1].end, 3), text, [(x.text, round(x.start, 3), round(x.end, 3)) for x in g]))
+    return out
 
 
 def onto_clip(lines: Sequence[Line], parts: Sequence[Tuple[float, float]]) -> List[Line]:
@@ -176,10 +207,7 @@ def get_lines(path: str, a: float, b: float, *, movie: Optional[str] = None, par
                         lines = onto_clip(lines, mapping)
                     return within(lines, a, b), how
     if whisper is not None:
-        try:
-            words = whisper(path, a, b)
-        except Exception:  # noqa: BLE001 - no words: the speech finder alone is used
-            words = []
+        words = whisper(path, a, b)                      # an error here is the caller's to show: never "no words" when it failed
         if words:
             return within(from_words(words), a, b), "speech to text"
     return [], ""
