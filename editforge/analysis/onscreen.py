@@ -40,10 +40,8 @@ def available() -> bool:
 
 @lru_cache(maxsize=1)
 def _model() -> Any:
-    import onnxruntime as ort
-    opts = ort.SessionOptions()
-    opts.log_severity_level = 3
-    return ort.InferenceSession(str(_models() / "clip_vision.onnx"), opts, providers=["CPUExecutionProvider"])
+    from ..accel import Session
+    return Session(_models() / "clip_vision.onnx")
 
 
 @lru_cache(maxsize=1)
@@ -96,15 +94,21 @@ def look(path: str, times: Sequence[float], cancel: Optional[threading.Event] = 
         return None
     import numpy as np
     from ..core.ffmpeg import get_tools
-    pics = []
-    for k, t in enumerate(times):
+    from ..core.pool import in_order
+
+    def read(t: float) -> Any:
         if cancel is not None and cancel.is_set():
             return None
-        raw = subprocess.run([get_tools().ffmpeg, "-nostdin", "-v", "error", "-ss", f"{max(0.0, t):.3f}", "-i", path, "-frames:v", "1",
+        raw = subprocess.run([get_tools().ffmpeg, "-nostdin", "-v", "error", "-threads", "2", "-ss", f"{max(0.0, t):.3f}", "-i", path, "-frames:v", "1",
                               "-vf", "scale=-2:256", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True, timeout=120).stdout
         h = 256
         w = len(raw) // (h * 3)
-        pics.append(np.frombuffer(raw[:w * h * 3], np.uint8).reshape(h, w, 3) if w > 0 else np.zeros((h, h, 3), np.uint8))
+        return np.frombuffer(raw[:w * h * 3], np.uint8).reshape(h, w, 3) if w > 0 else np.zeros((h, h, 3), np.uint8)
+    pics = []
+    for k, pic in enumerate(in_order(read, times)):                       # several pictures are fetched at a time
+        if pic is None:
+            return None
+        pics.append(pic)
         if progress and k % 8 == 0:
             progress(0.7 * (k + 1) / max(1, len(times)))
     res = judge(pics)

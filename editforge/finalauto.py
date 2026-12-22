@@ -610,14 +610,16 @@ class FinalMaker:
             try:
                 if speaker_mod.available():
                     hit = st.splitter.store.find(st.fingerprint(src), a0, b0)
-                    sound, zero = (hit["files"]["voices"], float(hit["start"])) if hit else (src, 0.0)
                     lis = talk.Listener()
                     for k, p in enumerate(pieces):
                         self._check(cancel)
                         if p["end"] - p["start"] >= 0.5:
-                            pr = lis.probs(talk.read_audio(sound, p["start"] - zero, p["end"] - p["start"]))
+                            pr = lis.probs(talk.read_audio(src, p["start"], p["end"] - p["start"]))
+                            if hit and not (len(pr) and max(pr) > 0.5):
+                                pr = lis.probs(talk.read_audio(hit["files"]["voices"], p["start"] - float(hit["start"]), p["end"] - p["start"]))
                             if len(pr) and max(pr) > 0.5:
-                                tk = speaker_mod.find(work.path, p["start"] - off, p["end"] - off, [], cancel, sound=sound, sound_shift=off - zero)
+                                tk = speaker_mod.find(work.path, p["start"] - off, p["end"] - off, [], cancel, sound=src, sound_shift=off,
+                                                      voices=(hit["files"]["voices"], off - float(hit["start"])) if hit else None)
                                 if tk is not None and any(v >= 0 for v in tk.talker):
                                     tk.start += off
                                     talkers[k] = tk

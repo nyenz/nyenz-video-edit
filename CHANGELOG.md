@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.49.0 — A faster engine for the AI, with the same results or better
+Every step was measured on real films before and after, and the results compared (numbers in BENCHMARKS.md).
+* **Separating the voices is 2.2 times faster**, who is talking 1.7 times, who is who 2.4 times, finding faces 1.8 times. The
+  heavy AI models now run on OpenVINO (Intel, free, inside the app); if it cannot run, the old engine does the work.
+* **Your graphics chip can help** (Intel): the first time a heavy job starts, the app checks once, in a program of its own, if
+  the chip is faster and gives the same answers. Only then is it used, and the step says so. If it ever fails, the processor
+  goes on from there.
+* **Who is who is more exact**: the full-precision face model replaces the 8-bit one.
+* The whole movie at a glance, listening, naming sounds and looking at pictures do several things at a time: 1.4 to 2.4 times
+  faster, every value the same.
+* **Old and noisy films**: with the voices separated, the app listened to the voices alone to find who talks and where, and the
+  splitter loses part of the talk of such films. Now it listens to both: in five minutes of a 1968 film it hears 167 s of talk
+  instead of 82 s, and sees 74 s of talking faces instead of 55 s. A modern film stays as good or a little better.
+* The app's own check also splits a sound and compares the two engines before every release.
+
 ## 1.48.0 — Faster everywhere, a director for Edit, and Automation makes the Final by itself
 **Fixed first**
 * **Speech to text did not work in the installed app.** A part it uses had changed; every file failed, and the app said "no

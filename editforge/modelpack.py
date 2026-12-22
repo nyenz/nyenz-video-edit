@@ -74,6 +74,11 @@ def local_whisper(home: Optional[Path] = None) -> Optional[str]:
     return None
 
 
+def model_path(name: str, home: Optional[Path] = None) -> Path:
+    """Where a model of the list is on this computer (it may not be there yet)."""
+    return _dest(next(f for f in FILES if f["name"] == name), home)
+
+
 def _dest(f: Dict[str, object], home: Optional[Path]) -> Path:
     from . import splitter
     base = splitter.models_dir(home)

@@ -58,6 +58,23 @@ class Listener:
             out.append(float(p.reshape(-1)[0]))
         return out
 
+    def probs_of(self, wavs: Sequence[Any]) -> List[List[float]]:
+        """``probs`` of several stretches of the same length, listened to at the same time (the same answers, much quicker)."""
+        np = self.np
+        if len(wavs) < 2 or len({len(w) for w in wavs}) > 1:
+            return [self.probs(w) for w in wavs]
+        wav = np.stack([np.asarray(w, dtype=np.float32) for w in wavs])
+        state = np.zeros((2, len(wavs), 128), dtype=np.float32)
+        x = np.zeros((len(wavs), CONTEXT + CHUNK), dtype=np.float32)
+        sr = np.array(SR, dtype=np.int64)
+        out = []
+        for i in range(0, wav.shape[1] - CHUNK + 1, CHUNK):
+            x[:, :CONTEXT] = x[:, -CONTEXT:]
+            x[:, CONTEXT:] = wav[:, i:i + CHUNK]
+            p, state = self.sess.run(None, {"input": x, "state": state, "sr": sr})
+            out.append(p.reshape(-1))
+        return np.stack(out, 1).astype(float).tolist() if out else [[] for _ in wavs]
+
 
 def read_audio(path: str, start: float, length: float) -> Any:
     """16 kHz mono float samples of a stretch of a file (silence where the file has no sound there)."""

@@ -18,6 +18,7 @@ def look(path: str, times: Sequence[float], cancel: threading.Event, progress: C
     looked at the long ones far too often). Empty when the person finder is not on this computer."""
     from . import subjects
     from .frames import at_times
+    from ..core.pool import ahead
     from ..core.media import probe_media
     if not subjects.ready(home):
         try:
@@ -29,7 +30,7 @@ def look(path: str, times: Sequence[float], cancel: threading.Event, progress: C
     w = 640
     h = max(2, int(round(w * (info.height or 360) / (info.width or 640) / 2)) * 2)
     out: Dict[float, Tuple[int, float]] = {}
-    for n, (t, rgb) in enumerate(at_times(path, times, w, h, cancel)):
+    for n, (t, rgb) in enumerate(ahead(at_times(path, times, w, h, cancel))):
         boxes = [x for x in subjects.detect_frame(sess, rgb) if x[4] == subjects.PERSON]
         big = max(((x[2] - x[0]) * (x[3] - x[1]) for x in boxes), default=0.0)
         out[round(t, 3)] = (len(boxes), round(float(big), 4))

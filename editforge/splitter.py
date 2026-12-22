@@ -155,18 +155,14 @@ def istft(spec, np, length: int = CHUNK):
 
 # --------------------------------------------------------------------------------------------- the model
 class Engine:
-    """The AI model, run with onnxruntime on the CPU."""
+    """The AI model, run on the best thing this computer has (see accel.py)."""
 
     def __init__(self, path: str, threads: Optional[int] = None):
         import numpy as np
-        import onnxruntime as ort
         self.np = np
-        opts = ort.SessionOptions()
-        opts.intra_op_num_threads = threads or _threads()
-        opts.inter_op_num_threads = 1
-        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        opts.enable_mem_pattern = False             # memory patterns kept GBs for good after a split (an 8 GB PC ran out)
-        self.session = ort.InferenceSession(str(path), opts, providers=["CPUExecutionProvider"])
+        from .accel import Session
+        self.session = Session(path, static=True)
+        self.where = self.session.where
         self.input = self.session.get_inputs()[0].name
 
     def __call__(self, chunk, fast: bool = True):

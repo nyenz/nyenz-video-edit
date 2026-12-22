@@ -281,6 +281,27 @@ def _say(line: str) -> None:
             fh.write(line + "\n")
 
 
+def _same_answer() -> bool:
+    """The fast engine and the old one agree on the people finder's face reader."""
+    import numpy as np
+    from . import accel
+    p = Path(__file__).resolve().parent / "models" / "sface.onnx"
+    x = {"data": np.random.default_rng(1).random((1, 3, 112, 112), dtype=np.float32) * 255}
+    a, b = accel.Session(p, static=True).run(None, x)[0], accel._ort(p).run(None, x)[0]
+    return bool(np.abs(a - b).max() < 1e-3 * np.abs(a).max())
+
+
+def _splits(model: Path) -> bool:
+    """Speech put through the sound splitter comes out in the voices."""
+    import numpy as np
+    from . import splitter
+    from .analysis.talk import read_audio
+    x = read_audio(str(Path(__file__).resolve().parent / "models" / "selftest_speech.flac"), 0, 6)
+    x = np.interp(np.arange(splitter.CHUNK) / splitter.SAMPLE_RATE, np.arange(len(x)) / 16000.0, x).astype(np.float32)
+    v, m, e = (float((k ** 2).sum()) for k in splitter.Engine(str(model))(np.stack([x, x])))
+    return v > 4 * (m + e)
+
+
 def check_readers() -> List[Tuple[bool, str]]:
     """Every AI reader is really run once on a little sound or a picture (being able to load is not enough: speech to text once
     loaded fine and then failed on every file, because a part it uses had changed)."""
@@ -309,9 +330,15 @@ def check_readers() -> List[Tuple[bool, str]]:
         pic = np.zeros((360, 640, 3), np.uint8)
         run("sees what is on screen", lambda: abs(sum(onscreen.judge([pic])[0]["groups"].values()) - 1) < 0.02)
         run("reads faces", lambda: whois.available() and whois.read_face(np.full((200, 200, 3), 120, np.uint8), [(70, 80), (130, 80), (100, 110), (78, 140), (122, 140)])[0] is not None)
+        from . import accel
+        out.append((accel.core() is not None or not getattr(sys, "frozen", False), accel.report()))        # the fast engine must be in the app
+        run("fast engine, same answer", _same_answer)
         run("sees who talks", lambda: speaker.available() and len(speaker._sessions()) == 3)
     except ImportError:
         pass
+    split = modelpack.model_path("sound-split-1.onnx")
+    if split.is_file():
+        run("splits the sound", lambda: _splits(split))
     if transnet.available():
         run("finds shot changes", lambda: len(transnet._session(transnet.model_file()).get_outputs()) >= 1)
     if speech.whisper_available() and modelpack.local_whisper():
@@ -412,6 +439,9 @@ def _quiet_windows() -> None:
 def main(argv: Optional[List[str]] = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     _quiet_windows()
+    if "--check-chip" in argv:                     # the check of the graphics chip, in a program of its own (see accel.py)
+        from .accel import check_main
+        return check_main(argv[argv.index("--check-chip") + 1])
     if "--selftest" in argv:
         return selftest()
     if "--version" in argv:

@@ -43,10 +43,8 @@ def available() -> bool:
 
 @lru_cache(maxsize=2)
 def _session(name: str) -> Any:
-    import onnxruntime as ort
-    o = ort.SessionOptions()
-    o.log_severity_level = 3
-    return ort.InferenceSession(str(_models() / name), o, providers=["CPUExecutionProvider"])
+    from ..accel import Session
+    return Session(_models() / name, static=True)
 
 
 @dataclass
@@ -153,13 +151,15 @@ def look(path: str, times: Sequence[float], cancel: Optional[threading.Event] = 
     import numpy as np
     from ..core.media import probe_media
     from .frames import at_times
+    from ..core.pool import ahead
     info = probe_media(path)
     if not info.width or not info.height:
         return Cast()
     H = max(2, int(round(W * info.height / info.width / 2)) * 2)
-    det = cv2.FaceDetectorYN.create(str(_models() / "yunet.onnx"), "", (W, H), 0.75, 0.3, 50)
+    from .yunet import finder
+    det = finder((W, H), 0.75)
     out = Cast()
-    for n, (t, rgb) in enumerate(at_times(path, times, W, H, cancel)):
+    for n, (t, rgb) in enumerate(ahead(at_times(path, times, W, H, cancel))):
         if cancel is not None and cancel.is_set():
             return None
         img = np.ascontiguousarray(rgb[:, :, ::-1])

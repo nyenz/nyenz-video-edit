@@ -873,6 +873,7 @@ def test_split_lets_the_models_memory_go(tmp_path, media):
     assert wait(sp)["state"] == "ready"
     assert sp._engine is None and made == [1]
     import inspect
-    from editforge import voicesplit as VS
+    from editforge import accel, voicesplit as VS
     for cls in (S.Engine, VS.VoiceEngine):
-        assert "enable_mem_pattern = False" in inspect.getsource(cls.__init__)
+        assert "from .accel import Session" in inspect.getsource(cls.__init__)
+    assert "enable_mem_pattern = False" in inspect.getsource(accel._ort)

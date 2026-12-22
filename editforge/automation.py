@@ -87,6 +87,7 @@ def listen(path: str, duration: float, has_audio: bool, cancel: threading.Event,
         return [0.0] * n, [-90.0] * n, [], []
     import numpy as np
     from .analysis import talk
+    from .core.pool import in_order
     lis = talk.Listener()
     probs: List[float] = []
     db: List[float] = []
@@ -95,27 +96,43 @@ def listen(path: str, duration: float, has_audio: bool, cancel: threading.Event,
     per = int(round(HOP * talk.SR))
     fine_per = int(round(0.05 * talk.SR))
     fine: List[float] = []
+    starts = []
     while t < duration - 1e-6:
+        starts.append(t)
+        t += chunk
+
+    def read(at: float) -> Any:
         if cancel.is_set():
             raise EditForgeError("Stopped.", "")
-        length = min(chunk, duration - t)
-        wav = talk.read_audio(path, t, length)
+        length = min(chunk, duration - at)
+        wav = talk.read_audio(path, at, length)
         want = int(round(length * talk.SR))
         if len(wav) < want:                                  # a short read (the sound ends early): silence
             wav = np.concatenate([wav, np.zeros(want - len(wav), dtype=np.float32)])
-        wav = wav[:want]
-        probs.extend(lis.probs(wav))
-        steps = max(1, int(math.ceil(len(wav) / per)))
-        for k in range(steps):
-            part = wav[k * per:(k + 1) * per]
-            rms = float(np.sqrt(np.mean(part.astype(np.float64) ** 2))) if len(part) else 0.0
-            db.append(20 * math.log10(max(rms, 1e-5)))
-        usable = (len(wav) // fine_per) * fine_per
-        if usable:
-            blocks = wav[:usable].astype(np.float64).reshape(-1, fine_per)
-            fine.extend((20 * np.log10(np.maximum(np.sqrt((blocks ** 2).mean(axis=1)), 1e-5))).tolist())
-        t += chunk
-        progress(min(1.0, t / duration))
+        return wav[:want]
+
+    def work(few: List[float]) -> Tuple[List[List[float]], List[Any]]:
+        wavs = [read(at) for at in few]
+        same = [w for w in wavs if len(w) == len(wavs[0])]          # (the last stretch is shorter: by itself)
+        return lis.probs_of(same) + [lis.probs(w) for w in wavs[len(same):]], wavs
+
+    # every stretch is listened to by itself, so several go at the same time: the answers are the same
+    few = 4
+    for g, (heard, wavs) in enumerate(in_order(work, [starts[i:i + few] for i in range(0, len(starts), few)])):
+        if cancel.is_set():
+            raise EditForgeError("Stopped.", "")
+        for p, wav in zip(heard, wavs):
+            probs.extend(p)
+            steps = max(1, int(math.ceil(len(wav) / per)))
+            for k in range(steps):
+                part = wav[k * per:(k + 1) * per]
+                rms = float(np.sqrt(np.mean(part.astype(np.float64) ** 2))) if len(part) else 0.0
+                db.append(20 * math.log10(max(rms, 1e-5)))
+            usable = (len(wav) // fine_per) * fine_per
+            if usable:
+                blocks = wav[:usable].astype(np.float64).reshape(-1, fine_per)
+                fine.extend((20 * np.log10(np.maximum(np.sqrt((blocks ** 2).mean(axis=1)), 1e-5))).tolist())
+        progress(min(1.0, (g + 1) * few * chunk / duration))
     db = (db + [-90.0] * n)[:n]
     sp = []
     per_hop = HOP / talk.STEP
@@ -1116,14 +1133,15 @@ class Runs:
             raise EditForgeError("No good parts were found.", "Try a longer movie.")
         note += (f" The shot-change AI found {added} the plain look missed." if net is not None else
                  " The shot-change AI is not on this computer: found by comparing pictures.")
-        self._step(rid, "scenes", state="done", progress=1.0, note=note)
+        from .accel import on_chip
+        self._step(rid, "scenes", state="done", progress=1.0, note=note + (on_chip("transnetv2.onnx") if net is not None else ""))
 
         # 4. the sound taken apart, then the words: the movie's subtitles, a subtitle file, or speech to text
         from .analysis import story, director, words as words_mod, speech as speech_mod
         from .analysis import talk as talk_mod
         if cfg["split"]:
             self._each(rid, "voices", picks, cancel, lambda q, t: R.split_voices(st, q, cancel, t),
-                       lambda: "Voices, music and effects apart: the words are heard without the music, the hits without the talk. Final uses the same split."
+                       lambda: "Voices, music and effects apart: the words are heard without the music, the hits without the talk. Final uses the same split." + on_chip("sound-split-1.onnx")
                        if any(q.get("split") for q in picks) else "No sound to separate.", "the whole sound is used.")
         else:
             self._step(rid, "voices", state="done", progress=1.0, note="Off in this automation's settings: the whole sound is used.")

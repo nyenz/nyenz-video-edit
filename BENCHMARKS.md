@@ -1,5 +1,31 @@
 # Benchmarks
 
+## The rule (from the owner of this app)
+**Every step must be as fast as it can be, and the quality must be the highest there is.** For every change that is meant to make
+something faster:
+1. Measure before and after, on a real film.
+2. Compare the results of the two: the same edit, the same picture, the same sound. A change that makes a result worse does not
+   go in, however fast it is. When a more exact way is also fast enough, the more exact way is used.
+3. Add a test that keeps the two ways equal, and write the numbers here.
+4. A quicker way that can fail (another engine, the graphics chip) always has the plain way behind it.
+
+## 1.49.0: a faster engine for the AI models, and more done side by side
+2 processor threads, no graphics chip, "Night of the Living Dead" (96 min) and "Tears of Steel". Old = 1.48.0.
+
+| step | old | new | the results |
+|---|---|---|---|
+| Separate voices, music, effects (120 s of sound) | 314 s | 143 s | no sample differs by more than 1 of 32,768 |
+| Who is talking (240 s) | 53.6 s | 31.6 s | the same answer for every picture |
+| Who is who (200 looks) | 21.5 s | 9.1 s | full-precision model: 2 of 38,781 pairs judged differently from the original, was 317 |
+| Find faces (one picture) | 14.4 ms | 8.2 ms | 500 pictures, 373 faces, at most 0.0001 pixels apart |
+| The whole movie at a glance (96 min) | 117.6 s | 74.5 s | every value equal |
+| Listen (20 min) | 10.4 s | 5.9 s | every value equal |
+| Hear what happens (20 min) | 8.6 s | 6.2 s | every value equal |
+| **Edit automation, the whole 96 min film** (voices off) | 897 s | 691 s | the four finished edits are the same to the last number |
+
+What was tried and not used: 16-bit sums (AMX) for splitting (4 times as fast, but only 34 dB from the exact answer); OpenVINO for
+TransNetV2, Kim Vocal 2 and Real-ESRGAN on the processor (no faster) and for the 8-bit CLIP and MiniLM (other answers).
+
 ## Method
 `tests/test_robustness.py::test_memory_stays_flat_with_many_cuts` runs `editforge edit` in a child process and samples the resident memory of the
 whole process tree (Python + every FFmpeg) every 30 ms, keeping the peak (`PeakMemoryMonitor`, summed RSS, so shared pages are counted more than once - a conservative number).

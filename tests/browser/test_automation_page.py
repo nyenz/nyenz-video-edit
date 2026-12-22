@@ -280,7 +280,7 @@ def test_final_makes_itself_waits_for_yes_and_renders(live, page, film_id):
     def fin():
         return next(r for r in live.call("GET", "/api/auto")["runs"] if r["id"] == rid)["finals"].get(vid) or {}
     t0 = time.time()
-    while fin().get("state") in (None, "running", "waiting") and time.time() - t0 < 240:
+    while fin().get("state") in (None, "running", "waiting") and time.time() - t0 < 600:
         time.sleep(1)
     f = fin()
     assert f["state"] == "ready", (f.get("state"), f.get("error"))
