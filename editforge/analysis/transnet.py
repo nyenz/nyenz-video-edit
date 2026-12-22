@@ -55,16 +55,8 @@ def _session(path: Path) -> Any:
     with _LOCK:
         s = _SESSIONS.get(str(path))
         if s is None:
-            import onnxruntime as ort
-            opts = ort.SessionOptions()
-            opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-            # every logical core (onnxruntime's own choice is the physical ones only: about half as fast here), and no
-            # busy-waiting, so the video reading next to it keeps its share
-            n = os.cpu_count() or 2
-            opts.intra_op_num_threads = n if n <= 4 else n - 1
-            opts.inter_op_num_threads = 1
-            opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
-            s = ort.InferenceSession(str(path), sess_options=opts, providers=["CPUExecutionProvider"])
+            from ..accel import Session
+            s = Session(path, static=True)
             _SESSIONS[str(path)] = s
         return s
 

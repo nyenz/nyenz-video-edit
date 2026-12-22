@@ -47,11 +47,12 @@ def available() -> bool:
 @lru_cache(maxsize=1)
 def _sessions() -> Tuple[Any, Any, Any]:
     import onnxruntime as ort
+    from ..accel import Session
     opts = ort.SessionOptions()
     opts.log_severity_level = 3
     m = _models()
     mk = lambda n: ort.InferenceSession(str(m / n), opts, providers=["CPUExecutionProvider"])
-    return mk("lrasd_audio_frontend.onnx"), mk("lrasd_visual_frontend.onnx"), mk("lrasd_av_backend.onnx")
+    return mk("lrasd_audio_frontend.onnx"), Session(m / "lrasd_visual_frontend.onnx"), mk("lrasd_av_backend.onnx")
 
 
 # ------------------------------------------------------------------------------------------------ the sound: MFCC
@@ -156,10 +157,28 @@ def _crop(gray: Any, box: Tuple[float, float, float, float], W: int, H: int) -> 
     return face[56:168, 56:168]
 
 
+def _where_voices(alone: Any, whole: Any, n: int) -> Any:
+    """For each of ``n`` pictures: True to listen to the voices alone, False where they are silent but the whole sound talks."""
+    import numpy as np
+    from .talk import STEP, Listener
+    lis = Listener()
+    pr = [np.asarray(lis.probs(x), np.float32) for x in (alone, whole)]
+    wide = max(1, int(round(0.4 / STEP)))                  # talk within 0.4 s counts: the short stops between words
+    near = []
+    for p in pr:
+        p = np.pad(p, wide, mode="edge") if len(p) else np.zeros(2 * wide + 1, np.float32)
+        near.append(np.lib.stride_tricks.sliding_window_view(p, 2 * wide + 1).max(1))
+    k = np.clip((np.arange(n) / FPS / STEP).astype(int), 0, min(len(near[0]), len(near[1])) - 1)
+    return ~((near[0][k] < 0.35) & (near[1][k] > 0.5))
+
+
 def find(path: str, start: float, end: float, cuts: Sequence[float] = (), cancel: Optional[threading.Event] = None,
-         progress: Optional[Callable[[float], None]] = None, sound: Optional[str] = None, sound_shift: float = 0.0) -> Optional[Talk]:
+         progress: Optional[Callable[[float], None]] = None, sound: Optional[str] = None, sound_shift: float = 0.0,
+         voices: Optional[Tuple[str, float]] = None) -> Optional[Talk]:
     """Who talks in path's start..end. Faces are never followed across a cut. ``sound``: another file with the sound (the
-    voices alone, or the movie when ``path`` is a silent working copy); path's time t is its time t + sound_shift."""
+    movie when ``path`` is a silent working copy); path's time t is its time t + sound_shift. ``voices``: (file, shift) of
+    the voices alone when the sound was split: the lips are matched to them where they hold talk. Where they are silent but
+    the whole sound talks (the splitter took it for noise: a third of the talk of an old film), to the whole sound."""
     if not available():
         return None
     import cv2
@@ -173,7 +192,8 @@ def find(path: str, start: float, end: float, cuts: Sequence[float] = (), cancel
     W = DETECT_W
     H = max(2, int(round(W * info.height / info.width / 2)) * 2)
     length = max(0.1, end - start)
-    det = cv2.FaceDetectorYN.create(str(_models() / "yunet.onnx"), "", (W, H), 0.7, 0.3, 50)
+    from .yunet import finder
+    det = finder((W, H))
     proc = subprocess.Popen([get_tools().ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-ss", f"{max(0.0, start):.3f}",
                              "-t", f"{length:.3f}", "-i", path, "-map", "0:v:0", "-an", "-vf", f"fps={FPS},scale={W}:{H}",
                              "-pix_fmt", "bgr24", "-f", "rawvideo", "-"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -243,7 +263,17 @@ def find(path: str, start: float, end: float, cuts: Sequence[float] = (), cancel
     out = Talk(start=start, faces=faces, talker=[-1] * n)
     if not faces:
         return out
-    feats = mfcc(read_audio(sound or path, max(0.0, start + (sound_shift if sound else 0.0)), length))
+    wav = read_audio(sound or path, max(0.0, start + (sound_shift if sound else 0.0)), length)
+    feats = mfcc(wav)
+    clean, use_clean = None, None
+    if voices is not None:
+        a = start + voices[1]
+        alone = read_audio(voices[0], max(0.0, a), length + min(0.0, a))
+        if a < 0:                                       # the split begins a little later than this part
+            alone = np.concatenate([np.zeros(int(-a * 16000), np.float32), alone])
+        alone = np.pad(alone, (0, max(0, len(wav) - len(alone))))[:len(wav)]
+        clean = mfcc(alone)
+        use_clean = _where_voices(alone, wav, n)
     aud, vis, back = _sessions()
     best = [(-99.0, -1)] * n
     for fi, f in enumerate(faces):
@@ -261,25 +291,33 @@ def find(path: str, start: float, end: float, cuts: Sequence[float] = (), cancel
         video, audio = video[:m], audio[:4 * m]
         # the lips and the sound are each read once (in blocks); only the last, light part looks at them in windows of 1, 2
         # and 4 s, as the demo does with all of it (three times the work for the same answer)
-        ae, ve = [], []
+        audio2 = clean[a0:a0 + 4 * len(frames)][:4 * m] if clean is not None else None
+        ae, ve, ae2 = [], [], []
         for i in range(0, m, BLOCK):
             j = min(m, i + BLOCK)
             if m - j < 12:
                 j = m
             ae.append(aud.run(None, {"audio_feature": audio[None, 4 * i:4 * j]})[0])
             ve.append(vis.run(None, {"visual_feature": video[None, i:j]})[0])
+            if audio2 is not None:
+                ae2.append(aud.run(None, {"audio_feature": audio2[None, 4 * i:4 * j]})[0])
             if j == m:
                 break
         ae, ve = np.concatenate(ae, axis=1), np.concatenate(ve, axis=1)
         m = min(m, ae.shape[1], ve.shape[1])
-        per = []
-        for secs in (1, 2, 4):
-            sc: List[float] = []
-            for i in range(0, m, secs * FPS):
-                j = min(m, i + secs * FPS)
-                sc += [float(v) for v in back.run(None, {"audio_embed": ae[:, i:j], "visual_embed": ve[:, i:j]})[0].ravel()]
-            per.append(sc[:m])
-        s = np.mean(per, axis=0)
+
+        def match(heard: Any) -> Any:
+            per = []
+            for secs in (1, 2, 4):
+                sc: List[float] = []
+                for i in range(0, m, secs * FPS):
+                    j = min(m, i + secs * FPS)
+                    sc += [float(v) for v in back.run(None, {"audio_embed": heard[:, i:j], "visual_embed": ve[:, i:j]})[0].ravel()]
+                per.append(sc[:m])
+            return np.mean(per, axis=0)
+        s = match(ae)
+        if ae2:
+            s = np.where(use_clean[np.clip(np.asarray(frames[:m]), 0, n - 1)], match(np.concatenate(ae2, axis=1)), s)
         s = np.convolve(s, np.ones(5) / 5, "same")      # smoothed over 0.2 s (as the demo does)
         score_of = {k: float(v) for k, v in zip(frames[:m], s)}
         f.scores = [round(score_of.get(k, -9.0), 3) for k in f.frames]

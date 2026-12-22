@@ -22,9 +22,11 @@
 * `realesr_general_x4v3.onnx`: Real-ESRGAN realesr-general-x4v3 (Xintao Wang et al., BSD 3-Clause,
   `realesrgan.LICENSE`). SHA-256 09b757accd747d7e423c1d352b3e8f23e77cc5742d04bae958d4eb8082b76fa4. Used by Export's
   "Sharpen the picture".
-* `sface.onnx`: SFace face recognition (Yaoyao Zhong et al., OpenCV Zoo `face_recognition_sface_2021dec`, 8-bit), Apache
-  License 2.0 (`apache-2.0.LICENSE`). SHA-256 2b0e941e6f16cc048c20aee0c8e31f569118f65d702914540f7bfdc14048d78a.
-  Used by Automation's "Who is who": the same face in different shots, so the main characters are known.
+* `sface.onnx`: SFace face recognition (Yaoyao Zhong et al., OpenCV Zoo `face_recognition_sface_2021dec`, full precision,
+  SHA-256 0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79), Apache License 2.0 (`apache-2.0.LICENSE`). Its
+  numbers are stored in 16 bits by `tools/slim_model.py` (SHA-256 ffcb7cf51d45ef1043c8b4c8c09957f37f89fcc8234bee21370488bac47d2614).
+  Used by Automation's "Who is who". Until 1.48 this was the 8-bit version: 317 of 38,781 pairs of faces were judged
+  differently from the full model, now 2.
 * `expression.onnx`: facial expression recognition (OpenCV Zoo `facial_expression_recognition_mobilefacenet_2022july`),
   Apache License 2.0. SHA-256 4f61307602fc089ce20488a31d4e4614e3c9753a7d6c41578c854858b183e1a9. Used by "Who is who":
   what a face shows (anger, fear, joy, sadness, surprise).
@@ -35,3 +37,6 @@
 
 TransNetV2 (every cut, hard or soft; MIT) is not in this folder: the installer puts it, Whisper and the voice splitter in
 the app's own models folder (see `editforge/modelpack.py`).
+
+**The engine.** The heavy models run with OpenVINO (Intel, Apache License 2.0, https://github.com/openvinotoolkit/openvino) when it
+is in the app, else with onnxruntime (MIT). See `editforge/accel.py`.

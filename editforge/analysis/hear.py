@@ -135,20 +135,28 @@ def listen(path: str, start: float, end: float, cancel: Optional[threading.Event
     groups_idx = {g: [labels.index(n) for n in names if n in labels] for g, names in GROUPS.items()}
     out = Heard(start=start, groups={g: [] for g in GROUPS})
     block = 60.0                                     # read a minute at a time (memory stays small)
+    parts = []
     t = start
     while t < end - 0.05:
+        n = min(block, end - t)
+        want = max(1, int(round(n / HOP)))
+        parts.append((t, n, want))
+        t += want * HOP
+
+    def hear(part: Tuple[float, float, int]) -> Any:
+        at, n, want = part
         if cancel is not None and cancel.is_set():
             return None
-        n = min(block, end - t)
-        wav = read_audio(path, t, n + 0.48)             # a little extra so the last patch is whole
-        p = patches(wav)
-        want = max(1, int(round(n / HOP)))
-        p = p[:want]
-        scores = sess.run(None, {"patches": p.astype(np.float32)})[0]
+        wav = read_audio(path, at, n + 0.48)            # a little extra so the last patch is whole
+        return sess.run(None, {"patches": patches(wav)[:want].astype(np.float32)})[0]
+
+    from ..core.pool import in_order
+    for (at, n, want), scores in zip(parts, in_order(hear, parts)):       # (each minute is heard by itself: several at a time)
+        if scores is None:
+            return None
         for g, idx in groups_idx.items():
             out.groups[g] += [round(float(v), 4) for v in (scores[:, idx].max(axis=1) if idx else np.zeros(len(scores)))]
         out.top += [labels[int(i)] for i in scores.argmax(axis=1)]
-        t += want * HOP
         if progress:
-            progress(min(1.0, (t - start) / max(0.1, end - start)))
+            progress(min(1.0, (at + want * HOP - start) / max(0.1, end - start)))
     return out

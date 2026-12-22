@@ -87,13 +87,8 @@ def _session(home: Optional[Path] = None) -> Any:
     path = str(_models_dir(home) / MODEL["name"])
     with _LOCK:
         if path not in _SESSION:
-            import onnxruntime as ort
-            o = ort.SessionOptions()
-            o.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-            n = os.cpu_count() or 2
-            o.intra_op_num_threads = n if n <= 4 else n - 1
-            o.add_session_config_entry("session.intra_op.allow_spinning", "0")
-            _SESSION[path] = ort.InferenceSession(path, o, providers=["CPUExecutionProvider"])
+            from ..accel import Session
+            _SESSION[path] = Session(path, static=True)
         return _SESSION[path]
 
 

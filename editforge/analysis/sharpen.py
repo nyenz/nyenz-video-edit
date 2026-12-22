@@ -36,10 +36,8 @@ def available() -> bool:
 
 @lru_cache(maxsize=1)
 def _session() -> Any:
-    import onnxruntime as ort
-    opts = ort.SessionOptions()
-    opts.log_severity_level = 3
-    return ort.InferenceSession(str(_model()), opts, providers=["CPUExecutionProvider"])
+    from ..accel import Session
+    return Session(_model(), static=True)
 
 
 def frame(img: Any, band: Tuple[int, int]) -> Any:

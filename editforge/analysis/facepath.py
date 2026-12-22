@@ -291,7 +291,7 @@ def detect_faces(path: str, start: float, end: float, src_w: int, src_h: int, sa
     except Exception:
         raise FeatureUnavailable("Face tracking is switched off because the free 'opencv-python-headless' add-on is not installed.",
                                  "Install it with:  pip install 'opencv-python-headless<5'   -- or use  reframe 9:16 mode=center")
-    from .faces import FACE_MODEL, opencv_available
+    from .faces import opencv_available
     if not opencv_available():
         raise FeatureUnavailable("Face tracking is switched off because this OpenCV is too old, or a file of the app is missing.",
                                  "Install the app again, or use  reframe 9:16 mode=center")
@@ -306,7 +306,8 @@ def detect_faces(path: str, start: float, end: float, src_w: int, src_h: int, sa
     prev = None
     n = 0
     size = w * h * 3
-    det = cv2.FaceDetectorYN.create(str(FACE_MODEL), "", (w, h), 0.7, 0.3, 50)
+    from .yunet import finder
+    det = finder((w, h))
     assert proc.stdout is not None
     try:
         while True:
