@@ -47,7 +47,7 @@ from .. import clipsets as clip_mod
 STATIC_DIR = Path(__file__).parent / "static"
 JS, CSS = "application/javascript; charset=utf-8", "text/css; charset=utf-8"
 STATIC_FILES = {"ui.css": CSS, "ui.js": JS, "app.js": JS, "workshop.js": JS, "editor.js": JS, "steps.js": JS, "layers.js": JS, "frame.js": JS, "combine.js": JS,
-                "home.js": JS, "logo.svg": "image/svg+xml", "logo.png": "image/png"}
+                "home.js": JS, "autofinal.js": JS, "logo.svg": "image/svg+xml", "logo.png": "image/png"}
 _STATIC: Dict[str, Tuple[int, bytes, bytes, str]] = {}          # name -> (mtime, body, gzipped body, etag)
 _STATIC_REF = re.compile(r'(/static/([\w.]+))(?=")')
 
@@ -142,22 +142,9 @@ def quick_features() -> Dict[str, bool]:
             except (ImportError, ValueError):
                 return False
 
-        cv = has("cv2") and _opencv_major() < 5           # OpenCV 5 dropped the face finder EditForge uses
+        cv = has("cv2")
         _FEATURES.update({"captions": has("faster_whisper"), "faces": cv, "objects": cv and has("numpy")})
     return dict(_FEATURES)
-
-
-def _opencv_major() -> int:
-    try:
-        from importlib import metadata
-    except ImportError:  # pragma: no cover
-        return 4
-    for dist in ("opencv-python-headless", "opencv-python", "opencv-contrib-python", "opencv-contrib-python-headless"):
-        try:
-            return int(metadata.version(dist).split(".")[0])
-        except Exception:  # noqa: BLE001 - not installed under this name (or no metadata in the app): try the next
-            continue
-    return 4
 
 
 def examples_dir() -> Path:
@@ -205,6 +192,9 @@ class AppState:
         self.clipsets = self.home / "clipsets"
         for d in (self.projects, self.thumbs, self.clipsets):
             d.mkdir(parents=True, exist_ok=True)
+        self._docs_lock = threading.RLock()
+        self._docs_known: Dict[str, Dict[str, Any]] = {}
+        self._lengths: Dict[Any, float] = {}
         self._task_lock = threading.RLock()            # one change at a time to a project's background task
         self.scenes = clip_mod.SceneFinder(self.home / "scenes", self.fingerprint, read_from=self._quick_copy, on_done=self._scenes_done,
                                             home=self.home)
@@ -275,8 +265,9 @@ class AppState:
         st = real.stat()
         for lid, e in self.links.items():
             if e["path"] == str(real):
-                e.update(size=st.st_size, mtime=st.st_mtime)
-                self._save_links()
+                if e.get("size") != st.st_size or e.get("mtime") != st.st_mtime:       # (pages ask for this every second)
+                    e.update(size=st.st_size, mtime=st.st_mtime)
+                    self._save_links()
                 return f"l/{lid}/{clean_filename(e['name'])}"
         lid = uuid.uuid4().hex[:12]
         self.links[lid] = {"path": str(real), "name": real.name, "size": st.st_size, "mtime": st.st_mtime, "added": time.time()}
@@ -1097,7 +1088,14 @@ class AppState:
                               "what": ("Automation · " + cur["name"]) if cur else "Automation · waiting", "progress": f,
                               "since": float(r.get("started") or r.get("created") or 0), "link": "/?phase=auto",
                               "stop": "/api/auto/" + r["id"] + "/stop", "stop_tip": "Stop this automation. What it made so far is kept."})
-            elif r.get("state") in ("done", "failed") and now - float(r.get("ended") or 0) < 900:
+            for vid_, fin in (r.get("finals") or {}).items():
+                if fin.get("state") in ("running", "waiting"):
+                    cur = next((s_ for s_ in fin.get("steps") or [] if s_.get("state") == "running"), None)
+                    items.append({"kind": "auto", "title": str(r.get("name") or "Automation"), "state": "running" if fin["state"] == "running" else "queued",
+                                  "what": ("Automation Final · " + cur["name"]) if cur else "Automation Final · waiting", "progress": self.auto.final.progress(fin)[0],
+                                  "since": float(fin.get("started") or 0) or now, "link": "/?phase=auto",
+                                  "stop": "/api/auto/" + r["id"] + "/final/" + vid_ + "/stop", "stop_tip": "Stop making this Final."})
+            if r.get("state") in ("done", "failed") and now - float(r.get("ended") or 0) < 900:
                 items.append({"kind": "auto", "title": str(r.get("name") or "Automation"), "state": r["state"],
                               "what": "Automation ready to check" if r["state"] == "done" else "Automation failed: " + str(r.get("error") or "")[:120],
                               "progress": 1.0, "since": float(r.get("ended") or 0), "link": "/?phase=auto"})
@@ -1127,15 +1125,53 @@ class AppState:
         return proj
 
     def all_projects(self) -> List[Dict[str, Any]]:
-        out = []
-        for f in self.projects.glob("*.json"):
+        """Every stored project, to read (change one with load_project / patch_project, never here)."""
+        return [d for d in self._docs(self.projects) if isinstance(d.get("pieces"), list)]
+
+    def _docs(self, folder: Path) -> List[Dict[str, Any]]:
+        """The JSON files of a folder. A file is read again only when it changed (its time or size): Home, Activity and
+        Automation ask for this every second, and reading 250 projects each time took half a second."""
+        out: List[Dict[str, Any]] = []
+        with self._docs_lock:
+            known = self._docs_known.setdefault(str(folder), {})
+            here = set()
             try:
-                d = json.loads(f.read_text(encoding="utf-8"))
-                if isinstance(d, dict) and d.get("id") and isinstance(d.get("pieces"), list):
-                    out.append(d)
-            except (OSError, ValueError):
-                continue
+                entries = list(os.scandir(folder))
+            except OSError:
+                return out
+            for e in entries:
+                if not e.name.endswith(".json"):
+                    continue
+                try:
+                    st = e.stat() if os.name != "nt" else os.stat(e.path)      # (Windows' folder listing can show an old size)
+                    sig = (st.st_mtime_ns, st.st_size)
+                    old = known.get(e.name)
+                    if old is None or old[0] != sig:
+                        with open(e.path, encoding="utf-8") as fh:
+                            d = json.load(fh)
+                        old = known[e.name] = (sig, d if isinstance(d, dict) and d.get("id") else None)
+                except (OSError, ValueError):
+                    known.pop(e.name, None)
+                    continue
+                here.add(e.name)
+                if old[1] is not None:
+                    out.append(dict(old[1]))
+            for gone in set(known) - here:
+                del known[gone]
         return out
+
+    def _length_of(self, d: Dict[str, Any]) -> float:
+        """How long a stored project plays, worked out once per saved state."""
+        key = (d["id"], d.get("updated"), len(d["pieces"]))
+        with self._docs_lock:
+            v = self._lengths.get(key)
+        if v is None:
+            v = round(project_mod.step_length(project_mod.clean_project(d, 1e9)["pieces"]), 3)
+            with self._docs_lock:
+                if len(self._lengths) > 5000:
+                    self._lengths.clear()
+                self._lengths[key] = v
+        return v
 
     def list_projects(self) -> List[Dict[str, Any]]:
         """The Home screen's cards: newest opened first. 'missing' when the video was moved or deleted."""
@@ -1154,7 +1190,7 @@ class AppState:
                 out.append({"id": d["id"], "name": d["name"], "source": d["source"], "source_name": str(d["source"]).rsplit("/", 1)[-1],
                             "pieces": len(pieces), "updated": d.get("updated", 0), "opened": d.get("opened") or d.get("updated", 0),
                             "trashed": d.get("trashed") or 0, "missing": missing, "size": size, "duration": dur,
-                            "length": round(project_mod.step_length(project_mod.clean_project(d, 1e9)["pieces"]), 3),
+                            "length": self._length_of(d),
                             "steps": len(d.get("steps") or []), "has_video": bool(src.get("has_video", True)),
                             "stage": d.get("stage") if d.get("stage") in project_mod.STAGES else "edit",
                             "parent": str(d.get("parent") or ""), "version": str(d.get("version") or ""), "auto": str(d.get("auto") or ""),
@@ -1363,15 +1399,7 @@ class AppState:
         return data
 
     def all_clipsets(self) -> List[Dict[str, Any]]:
-        out = []
-        for f in self.clipsets.glob("*.json"):
-            try:
-                d = json.loads(f.read_text(encoding="utf-8"))
-                if isinstance(d, dict) and d.get("id") and isinstance(d.get("clips"), list):
-                    out.append(d)
-            except (OSError, ValueError):
-                continue
-        return out
+        return [d for d in self._docs(self.clipsets) if isinstance(d.get("clips"), list)]
 
     def source_duration(self, ident: str) -> Optional[float]:
         """Length of a project's video, or None when it is gone (moved, deleted, or freed)."""

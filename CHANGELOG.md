@@ -1,5 +1,39 @@
 # Changelog
 
+## 1.48.0 — Faster everywhere, a director for Edit, and Automation makes the Final by itself
+**Fixed first**
+* **Speech to text did not work in the installed app.** A part it uses had changed; every file failed, and the app said "no
+  words found" instead of showing the error. The sound now goes in directly, errors are shown, and every build really runs
+  each AI reader once (also inside the installed app) before it is published.
+* Undo steps made just before closing the page are kept. Clicks in the sound where two moments meet are gone (5 ms fades,
+  only where the video really jumps). A Final or automation cut off by closing the app can be started again.
+* Face following uses the newer face finder that is already in the app (YuNet); the old one is gone.
+
+**Faster, same picture and sound**
+* Tall videos with a blurred background: the picture work is about 4.8 times faster on 4K shorts, with the same picture
+  (every mask shape is compared with the old way in the tests) and half the memory. It also uses all cores.
+* Automation works from a small copy; shots are found in one pass; calm stretches are skipped by the shot AI (same cuts).
+* "Who is talking" looks for faces on every third picture: about 3 times faster.
+* Home and Activity no longer read every project from disk again and again.
+
+**Automation, Edit** (22 to 24 steps, folded; open them to see what each found)
+* The whole movie is seen at a glance first, so the best parts are chosen by picture as well as sound.
+* Voices are separated first (can be switched off). Speech to text reads the whole sound and the voices alone, and keeps the
+  surer one stretch by stretch: fewer word mistakes than either (0.22 against 0.29 and 0.30 on a real film).
+* What the words mean: lines that carry the story weigh more than small talk (English). Who is who: main characters and what
+  their faces show. Scenes are grouped by what they show, so a talk that cuts back and forth stays one scene.
+* **The director** weighs the whole edit at once: whole sentences, questions with their answers, hits with their reaction, a
+  strong start and end, no stutters. A second opinion marks both ways out of 100 and keeps the better one. Odd and Even are
+  kept different. Cuts move to quiet moments and faces are held a moment after a line.
+
+**Automation, Final** (new: its own tab; the normal Final page is not changed)
+* Make Final on a version: tall picture, soft strip, a camera that holds still, pans or follows and cuts between speakers,
+  captions, voices / music / effects balanced, your song with its strongest part (or yours), looped on the beat, cuts on the
+  beat, loudness for YouTube, and a last look for black pictures, silence and wrong length.
+* It makes a small preview and waits. Nothing is made in full quality until you press Approve.
+* Final settings: your own defaults, several sets, or copied from one of your shorts. Lowering the song under voices is off
+  until you switch it on.
+
 ## 1.47.0 — Four AI helpers inside the app: every cut, who is talking, what is on screen, sharpen
 All four run on your computer from the app's own files (no internet, no outside service), each with a free licence
 (MIT or BSD) listed in editforge/models/README.md.

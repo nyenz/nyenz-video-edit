@@ -71,7 +71,7 @@ def test_improve_fit_to_seconds(live, page, talk_id):
 
 def test_compare_with_my_edit(live, page, talk_id, tmp_path):
     from editforge.core.ffmpeg import get_tools
-    rid = live.call("POST", "/api/auto", {"source": "", "sources": [talk_id], "settings": {"lmin": 15, "lmax": 25, "versions": "odd", "ask": "never"}})["run"]["id"]
+    rid = live.call("POST", "/api/auto", {"source": "", "sources": [talk_id], "settings": {"lmin": 15, "lmax": 25, "versions": "odd", "ask": "never", "split": False}})["run"]["id"]
     for _ in range(240):
         run = next(r for r in live.call("GET", "/api/auto")["runs"] if r["id"] == rid)
         if run["state"] not in ("running", "waiting", "review"):

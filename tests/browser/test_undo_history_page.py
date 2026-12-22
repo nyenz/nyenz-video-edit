@@ -33,8 +33,7 @@ def test_back_goes_back_on_one_kind_and_survives_closing(live, page, back_id):
     page.click(".menu.ctx.sub div[role=menuitem] >> nth=0")                 # before the last loudness change
     assert page.evaluate("() => kept()[0].volume") == 0.4
     assert page.evaluate("() => kept().length") == 4 and page.evaluate("() => kept()[1].tone") == "warm"   # the cut and the tone stay
-    page.wait_for_timeout(1800)                                               # saved with the project
-    page.reload()
+    page.reload()                                                             # at once: closing right after a change loses nothing
     page.wait_for_function("() => typeof S !== 'undefined' && S.proj && S.hist && S.hist.Loudness", timeout=30000)
     page.click("#bBack")
     page.hover(".menu.ctx:not(.sub) div[role=menuitem]:has-text('Shape the sound')")

@@ -139,6 +139,12 @@ jobs:
           if ($bad.Count) { Say "error" "models" ($bad -join "; "); exit 1 }
           # the installed app finds the captions model there
           python -c "from editforge import modelpack as m; print(m.local_whisper())"
+          # ... and really writes down speech with it, in the installed app itself (it once loaded fine and failed on every file)
+          $env:EDITFORGE_SELFTEST_OUT = "$env:RUNNER_TEMP\selftest2.txt"
+          $p = Start-Process "$app\NyenzEdit.exe" -ArgumentList "--selftest" -Wait -PassThru
+          $said = Get-Content $env:EDITFORGE_SELFTEST_OUT; $said
+          if ($p.ExitCode -ne 0) { Say "error" "installed app" (($said | Select-String "FAIL") -join "; "); exit 1 }
+          if (-not ($said | Select-String "writes down speech")) { Say "error" "installed app" "speech to text was not tried"; exit 1 }
 
       - uses: actions/upload-artifact@v4
         with:

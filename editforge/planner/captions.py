@@ -76,7 +76,7 @@ def group_lines(words: Sequence[Tuple[str, float, float]], max_words: int = 6, m
             chars = sum(len(x[0]) + 1 for x in cur) + len(w[0])
             gap = w[1] - cur[-1][2]
             if len(cur) >= max_words or chars > max_chars or gap > max_gap or (w[2] - cur[0][1]) > max_duration \
-                    or cur[-1][0].endswith((".", "?", "!")) and len(cur) >= 2:
+                    or cur[-1][0].endswith((".", "?", "!")) and (len(cur) >= 2 or cur[-1][2] - cur[0][1] >= 0.4 or gap >= 0.3):
                 flush()
         cur.append(w)
     flush()

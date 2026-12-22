@@ -6,18 +6,17 @@ Python so it can be tested without it. Only ``detect_faces`` needs ``opencv-pyth
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Callable, List, Optional
+
+FACE_MODEL = Path(__file__).resolve().parent.parent / "models" / "yunet.onnx"
 
 
 def opencv_available() -> bool:
-    """True if a usable OpenCV is installed.
-
-    OpenCV 5 removed the face detector EditForge uses (``CascadeClassifier``), so version 5
-    counts as "not available" instead of crashing in the middle of an edit.
-    """
+    """True if faces can be found: OpenCV is here, with the face model that ships in the app (YuNet; any OpenCV from 4.8)."""
     try:
         import cv2
-        return hasattr(cv2, "CascadeClassifier") and hasattr(cv2, "data")
+        return hasattr(cv2, "FaceDetectorYN") and FACE_MODEL.is_file()
     except Exception:
         return False
 

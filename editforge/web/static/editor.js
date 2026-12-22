@@ -241,14 +241,19 @@ function noteHistory(before) {
     list.unshift({ when: now, before });
     if (list.length > 5) list.length = 5;
   }
-  clearTimeout(S.histTimer); S.histTimer = setTimeout(saveHistory, 1500);
+  clearTimeout(S.histTimer); S.histTimer = setTimeout(saveHistory, 600);
 }
 async function saveHistory() {
+  S.histTimer = null;
   if (!S.id) return;
   try { await api("/api/projects/" + S.id + "/history", { method: "PUT", json: { history: S.hist } }); } catch (e) { /* kept in memory; tried again next time */ }
 }
 async function loadHistory() {
-  try { const r = await api("/api/projects/" + S.id + "/history"); S.hist = r.history || {}; } catch (e) { S.hist = {}; }
+  let old = {};
+  try { old = (await api("/api/projects/" + S.id + "/history")).history || {}; } catch (e) { /* nothing kept */ }
+  // a change made while these were on their way stays on top of them
+  for (const [l, list] of Object.entries(S.hist)) old[l] = list.concat(old[l] || []).slice(0, 5);
+  S.hist = old;
 }
 /** Go back on one kind of change: only that kind comes back as it was (the cuts come back whole). */
 function backTo(label, i) {
@@ -4415,6 +4420,11 @@ function wire() {
   });
   // Leaving the page within half a second of a change: send the save in a way that survives closing the page.
   window.addEventListener("pagehide", () => {
+    if (S.histTimer) {                                        // the undo steps too
+      clearTimeout(S.histTimer); S.histTimer = null;
+      const h = JSON.stringify({ history: S.hist });
+      try { fetch("/api/projects/" + S.id + "/history", { method: "PUT", keepalive: h.length < 30000, headers: { "X-EditForge-Token": TOKEN, "Content-Type": "application/json" }, body: h }).catch(() => {}); } catch (e) { /* closing */ }
+    }
     if (!S.saveTimer) return;
     clearTimeout(S.saveTimer); S.saveTimer = null;
     const body = JSON.stringify({ name: S.proj.name, pieces: S.proj.pieces, settings: S.proj.settings, texts: S.proj.texts, steps: S.proj.steps, rule: S.proj.rule });

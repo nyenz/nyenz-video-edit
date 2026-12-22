@@ -39,9 +39,11 @@ BEAT_GAP = 0.6
 BEAT_BEFORE, BEAT_AFTER = 0.9, 0.7
 SNAP = 0.35                 # a cut point this close to a shot change moves onto it
 SLIVER = 0.5                # a bit of a shot shorter than this is a flash: it goes
-GLITCH = 0.35               # a gap this short inside one shot is filled
+GLITCH = 0.6                # a gap this short inside one shot is a stutter on screen, not a cut: it is filled
 OPENING = 1.2               # seconds of a scene's opening shot given back
 SCENE_COLOURS = 0.27        # colours differ this much: another place (the same test as Separate scenes)
+LINK = 0.84                 # two shots whose pictures are this alike (CLIP, cosine) show the same place
+LINK_REACH = (25.0, 10)     # ... looked for this many seconds and shots ahead (a talk cuts back and forth: A B A B)
 CLOSE_UP = 0.22             # the biggest person covers this share of the picture: a close-up
 # Walter Murch's 'Rule of Six' (In the Blink of an Eye): emotion 51 %, story 23 %, rhythm 10 % (the rest is the eye and
 # space, which a cut list cannot see). A shot's importance follows it: what it makes you feel, what it tells, its pace.
@@ -56,6 +58,10 @@ AIR_KEEP = (0.3, 0.5)       # kept before something starts / after it ends (the 
 AIR_LONG = 2.5             # nothing happens this long in the middle of a shot: cut out too (a pro cuts away)
 MOVE_FLOOR = 0.08           # the least "usual" subject motion (picture widths a second): below it, the picture is still
 EDGE = 0.75                 # a blip of life this close to a shot's edge is the cut found a little late
+# A quiet shot is not a dead shot: a viewer needs time to take in a new picture (editors hold a wide new place longest, a
+# picture seen before shortest). Only what is held longer than that, with nothing happening, is dead air.
+HOLD_NEW, HOLD_FACE, HOLD_SEEN = 2.2, 1.8, 1.0
+AGAIN = 0.92                # a picture this alike one shown before in this clip was seen already
 REACT = 2.0                 # a face seen within this many seconds after a line: a reaction (Murch: emotion)
 ACTION_ON = 0.3             # a named action sound (gunshot, crash, scream...) at least this sure: a hit
 
@@ -145,6 +151,11 @@ class Shot:
     seen: Dict[str, float] = field(default_factory=dict)   # what is on screen (CLIP groups: action, feeling, talk, ...)
     kind: str = ""          # the most likely kind of scene ("a gunfight", "two people talking", ...)
     credits: bool = False   # credits, a logo, a title card: never part of a short
+    vec: Any = field(default=None, repr=False)   # CLIP's numbers for the picture (how alike two shots are)
+    main: float = 0.0       # how much a main character is seen (1: the most seen person)
+    face: str = ""          # the strongest feeling on a face ("angry", "fearful", ...), "" when none
+    face_sure: float = 0.0
+    again: bool = False     # the same picture was shown before in this clip
 
 
 @dataclass
@@ -244,7 +255,8 @@ SILENT = -50.0              # dB: below this it is silence, whatever the clip is
 def read_clip(span: Span, cuts: Sequence[float], probs: Sequence[float], step: float, db_fine: Sequence[float],
               hop_mean: Any, feats: Any, loud_floor: float, still: float = STILL, quiet: float = -200.0,
               lines: Optional[Sequence[Any]] = None, names: Sequence[str] = (), people: Any = None,
-              heard: Any = None, moved: Any = None, talkers: Sequence[Any] = (), seen: Sequence[Any] = ()) -> Reading:
+              heard: Any = None, moved: Any = None, talkers: Sequence[Any] = (), seen: Sequence[Any] = (),
+              cast: Any = None, line_worth: Optional[Sequence[float]] = None) -> Reading:
     """Shots, scenes, sentences, beats and dead shots of the clip ``span``.
     hop_mean(name, a, b) -> mean of 'talk' / 'loud' / 'motion' / 'score' / 'mraw' (picture change) / 'db' over a..b.
     A dead shot: nobody talks, no hit, and it is black, or both frozen (mraw < still) and quiet (db < quiet).
@@ -286,18 +298,50 @@ def read_clip(span: Span, cuts: Sequence[float], probs: Sequence[float], step: f
             ref = ref * 0.7 + h * 0.3
         sh.scene = scene
     r.scenes = scene + 1
+    for t, res in seen or ():                          # what is on screen (one or more pictures a shot, averaged)
+        sh = r.shot_at(t)
+        if sh is None or not res:
+            continue
+        n_ = sh.seen.get("_n", 0.0)
+        for g, v in res["groups"].items():
+            sh.seen[g] = round((sh.seen.get(g, 0.0) * n_ + v) / (n_ + 1), 3)
+        if res.get("vec") is not None:
+            sh.vec = res["vec"] if sh.vec is None else (sh.vec * n_ + res["vec"]) / (n_ + 1)
+        sh.seen["_n"] = n_ + 1
+        if not sh.kind or res["groups"].get(r_group(res["kind"]), 0) > 0.5:
+            sh.kind = res["kind"]
+    for sh in r.shots:
+        sh.seen.pop("_n", None)
+        sh.credits = sh.seen.get("text", 0.0) >= 0.6
+        if sh.vec is not None:
+            sh.vec = sh.vec / max(1e-6, float((sh.vec ** 2).sum()) ** 0.5)
+        if cast is not None:
+            sh.main = round(cast.main(*sh.span), 3)
+            sh.face, sh.face_sure = cast.feeling(*sh.span)
+    if any(sh.vec is not None for sh in r.shots):
+        group_scenes(r)
     vad = sentences(probs, step, a, b)
     if r.lines:                                        # the lines said: a sentence ends where its line ends
         from .words import exchanges, weight
-        for ln in r.lines:
+
+        def line_weight(i: int, ln: Any) -> float:      # what the line tells (its meaning, when it could be read; a name, a question)
+            plain = 0.5 + 0.5 * weight(ln, r.names)
+            if line_worth is None or i >= len(line_worth):
+                return plain
+            return round(0.7 * line_worth[i] + 0.3 * plain, 3)
+        for ln_i, ln in enumerate(r.lines):
             x, y = max(a, ln.start - SENT_PAD[0]), min(b, ln.end + SENT_PAD[1])
             for vx, vy in vad:                         # subtitle times can be a little off: take in the speech it overlaps
                 if vx < y and vy > x and (vy - vx) < (y - x) + 2.0:
                     x, y = min(x, vx), max(y, vy)
-            r.units.append(Unit("sentence", (round(x, 3), round(y, 3)), 0.5 + 0.5 * weight(ln, r.names), core=(ln.start, ln.end)))
+            r.units.append(Unit("sentence", (round(x, 3), round(y, 3)), line_weight(ln_i, ln), core=(ln.start, ln.end)))
         for qa in exchanges(r.lines):
-            r.units.append(Unit("exchange", (round(max(a, qa[0] - SENT_PAD[0]), 3), round(min(b, qa[1] + SENT_PAD[1]), 3)), 0.9,
-                                core=qa))
+            sq, sa = r.shot_at(max(a, qa[0])), r.shot_at(min(b - 1e-3, qa[1] - 0.05))
+            if sq is not None and sa is not None and sq.vec is not None and sq.scene != sa.scene:
+                continue                               # the next line is said in another scene: it answers nothing
+            both = [u.weight for u in r.units if u.core and u.core[0] >= qa[0] - 0.01 and u.core[1] <= qa[1] + 0.01]
+            r.units.append(Unit("exchange", (round(max(a, qa[0] - SENT_PAD[0]), 3), round(min(b, qa[1] + SENT_PAD[1]), 3)),
+                                0.9 if line_worth is None or not both else min(1.0, max(both) + 0.1), core=qa))
         said = [u.span for u in r.units]
         for x, y in vad:                               # talking that no line covers (subtitles skip some): still a sentence
             if covered(said, (x, y)) < 0.3 * (y - x):
@@ -331,20 +375,9 @@ def read_clip(span: Span, cuts: Sequence[float], probs: Sequence[float], step: f
         mraw, db = raw.get(sh.span, (99.0, 0.0))
         is_quiet = db <= quiet + 1.0 or db < SILENT
         sh.dead = not talking and not hit and sh.talk < 0.1 and (sh.bright < DARK or (mraw < still and is_quiet))
+        if sh.seen and sh.bright >= DARK:              # the picture was looked at: quiet is not dead (see read_activity)
+            sh.dead = False
     r.units.sort(key=lambda u: u.span)
-    for t, res in seen or ():                          # what is on screen (one or two pictures a shot, averaged)
-        sh = r.shot_at(t)
-        if sh is None or not res:
-            continue
-        n_ = sh.seen.get("_n", 0.0)
-        for g, v in res["groups"].items():
-            sh.seen[g] = round((sh.seen.get(g, 0.0) * n_ + v) / (n_ + 1), 3)
-        sh.seen["_n"] = n_ + 1
-        if not sh.kind or res["groups"].get(r_group(res["kind"]), 0) > 0.5:
-            sh.kind = res["kind"]
-    for sh in r.shots:
-        sh.seen.pop("_n", None)
-        sh.credits = sh.seen.get("text", 0.0) >= 0.6
     if talkers:                                        # who is seen talking, shot by shot
         for sh in r.shots:
             parts = [(max(sh.span[0], tk.start), min(sh.span[1], tk.start + len(tk.talker) / 25.0), tk) for tk in talkers]
@@ -378,6 +411,8 @@ def read_activity(r: Reading, probs: Sequence[float], step: float, hop_mean: Any
         subj = [v / usual for v in vals]
     lines = [(u.core or u.span) for u in r.units if u.kind in ("sentence", "exchange")]
     hits = [u.at for u in r.units if u.kind == "beat"]
+    for k, sh in enumerate(r.shots):                    # was this very picture shown before?
+        sh.again = sh.vec is not None and any(q.vec is not None and float(q.vec @ sh.vec) >= AGAIN for q in r.shots[:k])
     ends = sorted(sp[1] for sp in lines)
     act: List[float] = []
     for i in range(n):
@@ -402,6 +437,9 @@ def read_activity(r: Reading, probs: Sequence[float], step: float, hop_mean: Any
         if sh is not None and sh.seen.get("empty", 0.0) >= 0.6:
             motion *= 0.6                              # moving, but nothing worth watching (an empty room, a blur)
         v = max(talk, hit, action, feeling, motion, react) + 0.25 * music
+        if sh is not None and sh.seen and not sh.credits and sh.bright >= DARK and sh.seen.get("empty", 0.0) < 0.6:
+            if tm - sh.span[0] < hold_of(sh):              # a viewer is still taking the picture in
+                v = max(v, 0.40 if sh.again else 0.55)
         if sh is not None and sh.bright < DARK:
             v = min(v, max(talk, hit, action))             # a black picture: only what is heard counts
         act.append(round(min(1.0, v), 3))
@@ -474,10 +512,15 @@ def rate(r: Reading) -> None:
     for sh in r.shots:
         hits = sum(1 for u in r.units if u.kind == "beat" and sh.span[0] <= u.at <= sh.span[1])
         close = 1.0 if sh.close >= CLOSE_UP else (0.5 if sh.people else 0.0)
-        felt = max(min(1.0, hits), min(1.0, sh.action / ACTION_ON), min(1.0, sh.feeling / 0.3), 0.8 if sh.reaction else 0.0)
+        if sh.main:                                    # one of the story's main people
+            close = max(close, 0.45 + 0.45 * sh.main)
+        felt = max(0.9 * sh.face_sure, min(1.0, hits), min(1.0, sh.action / ACTION_ON), min(1.0, sh.feeling / 0.3), 0.8 if sh.reaction else 0.0)
         if sh.seen:                                    # what is on screen: a fight, a kiss, crying
             felt = max(felt, min(1.0, (sh.seen.get("action", 0.0) + sh.seen.get("feeling", 0.0)) / 0.6))
-        emotion = 0.40 * min(1.0, sh.loud) + 0.30 * close + 0.30 * felt
+        if sh.seen:                                    # loud music is not emotion: faces and what happens count more
+            emotion = 0.20 * min(1.0, sh.loud) + 0.40 * close + 0.40 * felt
+        else:
+            emotion = 0.40 * min(1.0, sh.loud) + 0.30 * close + 0.30 * felt
         story = max([u.weight for u in r.units if u.kind in ("sentence", "exchange") and covered([sh.span], u.span) > 0.2] or
                     [0.0])
         rhythm = min(1.0, max(sh.motion if not r.act else 0.0, (sh.subject - 0.5) / 0.7 if r.act else 0.0,
@@ -511,6 +554,11 @@ def rate(r: Reading) -> None:
             why.append(f"{hits} action hit{'s' if hits != 1 else ''}")
         if close:
             why.append("close-up" if close == 1 else f"{close} close-ups")
+        if any(s.main >= 0.5 for s in shots):
+            why.append("a main character")
+        felt = [s.face for s in shots if s.face_sure >= 0.5 and s.face]
+        if felt:
+            why.append(f"a face: {max(set(felt), key=felt.count)}")
         kinds = [s.kind for s in shots if s.kind and r_group(s.kind) in ("action", "feeling", "spectacle")]
         if kinds:
             why.append(max(set(kinds), key=kinds.count).replace("a ", "", 1).replace("an ", "", 1))
@@ -615,13 +663,33 @@ HOOK = 3.0                  # the first seconds decide whether a viewer stays (m
 TRIM_MAX = 6.0              # the most a weak start or a weak end loses
 
 
+def _lost(u: Unit, banned: Sequence[Span]) -> bool:
+    """Is a real part of what is said (or hit) inside a skipped stretch? (A line's last breath over a title card is not.)"""
+    x, y = u.core or u.span
+    return covered(banned, (x, y)) > min(0.35, 0.2 * (y - x)) + 1e-6
+
+
+def live_units(r: Reading, banned: Sequence[Span]) -> List[Unit]:
+    """The units that can still be used, with whatever little of them lies in a skipped stretch cut off."""
+    out = []
+    for u in r.units:
+        if not banned or not inter([u.span], banned):
+            out.append(u)
+        elif not _lost(u, banned):
+            left = max(sub([u.span], banned) or [(0.0, 0.0)], key=lambda s: s[1] - s[0])
+            if left[1] - left[0] > 0.1:
+                x, y = u.core or u.span
+                out.append(Unit(u.kind, left, u.weight, u.at, (max(x, left[0]), min(y, left[1]))))
+    return out
+
+
 def widen_banned(r: Reading, banned: Sequence[Span]) -> List[Span]:
     """A skipped scene takes with it whatever is said or hit across its edge (never half a sentence)."""
     out = norm(banned)
     for _ in range(3):
         grown = out
         for u in r.units:
-            if inter([u.span], out) and covered(out, u.span) < (u.span[1] - u.span[0]) - 1e-3:
+            if u.kind != "exchange" and _lost(u, out) and covered(out, u.span) < (u.span[1] - u.span[0]) - 1e-3:
                 grown = add(grown, [u.span])
         if grown == out:
             break
@@ -662,7 +730,7 @@ def plan(r: Reading, kept: Sequence[Span], removed: Sequence[Span], lmin: float,
     banned = widen_banned(r, banned)
     k = sub(norm(kept), banned)
     removed = sub(removed, banned)
-    units = [u for u in r.units if not inter([u.span], banned)]
+    units = live_units(r, banned)
     # 1. whole sentences and beats
     for u in sorted(units, key=lambda u: u.kind != "exchange"):
         have = covered(k, u.span)
@@ -695,11 +763,7 @@ def plan(r: Reading, kept: Sequence[Span], removed: Sequence[Span], lmin: float,
     cores = [u.core or u.span for u in units]
     k, notes["flashes"] = _slivers(k, r, cores)
     # 5. glitches filled, lone bits gone
-    filled = []
-    for (a, b), (c, d) in zip(k, k[1:]):
-        if c - b < GLITCH and r.shot_at(b - 1e-3) is r.shot_at(c + 1e-3):
-            filled.append((b, c))
-    k = add(k, filled)
+    k = fill_glitches(r, k, banned)
     k = [s for s in k if s[1] - s[0] >= SLIVER or any(covered([s], u) > 0.02 for u in unit_spans)]
     # 6. the story: a strong start (the hook) and a strong end; weak blocks at either end go (never a protected part)
     start_at, end_at = (k[0][0] if k else 0.0), (k[-1][1] if k else 0.0)
@@ -922,3 +986,55 @@ def r_group(kind: str) -> str:
         return lab["groups"][lab["labels"].index(kind)]
     except Exception:  # noqa: BLE001
         return ""
+
+
+def hold_of(sh: Shot) -> float:
+    """How long a viewer needs to take this picture in."""
+    if sh.again:
+        return HOLD_SEEN
+    return HOLD_FACE if sh.close >= CLOSE_UP or sh.main else HOLD_NEW
+
+
+def group_scenes(r: Reading) -> None:
+    """Which shots belong to one scene, by what the pictures show (overlapping links, Hanjalic et al.): when a shot a little
+    later shows the same place or person as this one, everything between them is the same scene. A talk that cuts back and
+    forth between two faces is one scene, however different the two pictures are. A title card always parts two scenes."""
+    n = len(r.shots)
+    reach = list(range(n))                              # how far the scene of shot k surely goes
+    # in some films every picture is a little like every other (black and white, one house, one colour grade): "alike" is
+    # then measured from there
+    far = sorted(float(p.vec @ q.vec) for i, p in enumerate(r.shots) for q in r.shots[i + 8::5] if p.vec is not None and q.vec is not None)
+    usual = far[len(far) // 2] if len(far) >= 8 else 0.0
+    link = min(0.95, max(LINK, usual + 0.6 * (1 - usual)))
+    for k, sh in enumerate(r.shots):
+        if sh.vec is None or sh.credits:
+            continue
+        for m in range(k + 1, min(n, k + 1 + LINK_REACH[1])):
+            q = r.shots[m]
+            if q.credits or q.span[0] - sh.span[1] > LINK_REACH[0]:
+                break
+            if q.vec is not None and float(sh.vec @ q.vec) >= link:
+                reach[k] = m
+    scene, end = 0, 0
+    for k, sh in enumerate(r.shots):
+        sh.opening = False
+        if k == 0:
+            sh.opening, end = True, reach[0]
+        elif k > end:
+            scene += 1
+            sh.opening, end = True, reach[k]
+        else:
+            end = max(end, reach[k])
+        sh.scene = scene
+    r.scenes = scene + 1
+
+
+def fill_glitches(r: Reading, k: Sequence[Span], banned: Sequence[Span] = (), room: float = 1e9) -> List[Span]:
+    """Half a second taken out of the middle of one shot looks like the video stuttered: it goes back (while there is room)."""
+    k = norm(k)
+    back = []
+    for (_, b), (c, _d) in zip(k, k[1:]):
+        if c - b < GLITCH and c - b <= room and r.shot_at(b - 1e-3) is r.shot_at(c + 1e-3) and not inter([(b, c)], banned):
+            back.append((b, c))
+            room -= c - b
+    return add(k, back)

@@ -117,7 +117,7 @@ class Analyzer:
         good part of the picture; 640 is about four times slower and also finds small faces in wide shots.
         """
         from .facepath import Face, detect_faces
-        params = {"a": round(start, 1), "b": round(end, 1), "fps": 4.0}
+        params = {"a": round(start, 1), "b": round(end, 1), "fps": 4.0, "finder": "yunet"}
         if width != 320:
             params["w"] = width
 

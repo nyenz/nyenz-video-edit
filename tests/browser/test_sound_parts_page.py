@@ -28,7 +28,9 @@ def split_movie(live, movie, tmp_path_factory):
     for name, hz in (("music", 1000), ("effects", 3000)):
         run(["-f", "lavfi", "-i", f"sine=frequency={hz}:duration=182", "-ar", "16000", "-c:a", "flac", str(folder / (name + ".flac"))])
     store.write_meta(folder, 0.0, 182.0, 1.0, "fast")
-    return fid
+    yield fid
+    import shutil
+    shutil.rmtree(folder.parent, ignore_errors=True)              # the other tests use this movie without a split
 
 
 @pytest.fixture(scope="module")

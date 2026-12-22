@@ -17,6 +17,7 @@ import json
 import os
 import math
 import re
+import shutil
 import threading
 import time
 import traceback
@@ -31,7 +32,7 @@ RUN_ID = r"[0-9a-f]{12}"
 HOP = 0.5                       # seconds in one judged step
 RANGES = ((60, 80), (80, 100), (90, 110), (100, 120), (120, 140))   # length of a short: anywhere inside the range (1:00 to 2:20)
 PAD = 10.0                      # seconds looked at around a best part (its start and end move onto the nearest scene cut)
-CANDIDATES = 2                  # best parts looked at (for scenes and motion) for every short wanted
+EXTRA_PARTS = 1                 # best parts looked at closely beyond the number of shorts wanted (the weakest is dropped)
 MAX_SHORTS = 12
 KEEP_SHARE = 0.5 * 0.75         # a version keeps half the clip (odd / even), then 3 of every 4 seconds
 EXTRA = 1.2                     # take a little more than needed, so the dull parts can go
@@ -363,6 +364,76 @@ def best_window(j: Judged, a: float, b: float, length: float, cuts: Sequence[flo
 BEST = (90.0, 110.0)            # the best length for a short: 1:30 to 1:50
 
 
+def blend(j: Judged, glance: Dict[str, List[float]]) -> None:
+    """What the movie shows and its named sounds, worked into the score of every step. Action, faces that feel something and
+    people talking are worth watching; empty pictures are not; credits and title cards never are."""
+    if not glance:
+        return
+    n = len(j.score)
+    get = lambda k: (list(glance.get(k) or []) + [0.0] * n)[:n]
+    act, feel, talk_, view, empty, text = (smooth(get(k), 3) for k in ("action", "feeling", "talk", "view", "empty", "text"))
+    hits, cries = smooth(get("hits"), 3), smooth(get("cries"), 3)
+    for i in range(n):
+        shown = 0.9 * act[i] + 0.9 * feel[i] + 0.35 * talk_[i] + 0.35 * view[i] - 0.4 * empty[i]
+        heard = 0.6 * hits[i] + 0.6 * cries[i]
+        ends = i < 0.07 * n or i > 0.92 * n              # credits stand at the ends; words on a screen in the middle are often story
+        j.score[i] = 0.4 * j.score[i] + 0.5 * shown + 0.3 * heard - (2.0 if ends else 0.4) * text[i]
+
+
+def smooth(vals: Sequence[float], reach: int) -> List[float]:
+    """Each value averaged with its neighbours, ``reach`` steps to each side."""
+    n = len(vals)
+    run = [0.0]
+    for v in vals:
+        run.append(run[-1] + v)
+    return [(run[min(n, i + reach + 1)] - run[max(0, i - reach)]) / (min(n, i + reach + 1) - max(0, i - reach)) for i in range(n)]
+
+
+def fit_protect(r: Any, yours: Sequence[Tuple[float, float]], wish: Sequence[Any], lmax: float) -> Tuple[List[Tuple[float, float]], bool]:
+    """What may never be cut. Your must-keep scenes whole when they fit in 80 % of the length, else the strongest things said
+    and done in them; then, up to 40 % of the length, the strongest things of the scenes the app is sure of. (A whole film
+    scene can be minutes long: keeping all of it made a short of 4:36 once.) Returns (spans, were yours too long)."""
+    from .analysis import story as S
+    out: List[Tuple[float, float]] = S.norm(yours)
+    over = S.total(out) > 0.8 * lmax
+
+    def best(units: Sequence[Any], room: float, start: List[Tuple[float, float]]) -> List[Tuple[float, float]]:
+        k = list(start)
+        for u in sorted(units, key=lambda u: -(u.weight + (0.05 if u.kind == "exchange" else 0.0))):
+            new = S.add(k, [u.span])
+            if S.total(new) <= room:
+                k = new
+        return k
+    if over:
+        out = best([u for u in r.units if S.covered(yours, u.span) > 0.6 * (u.span[1] - u.span[0])], 0.8 * lmax, [])
+    if wish:
+        out = best([u for u in wish if u.weight >= 0.75], max(S.total(out), 0.4 * lmax), out)
+    return S.norm(out), over
+
+
+def understand(q: Dict[str, Any], names: Sequence[str] = ()) -> Any:
+    """Everything the readers found about a pick, put together into a story.Reading."""
+    from .analysis import story, talk
+    x, j = q["item"], q["item"]["judged"]
+    arrs = {"talk": j.speech, "loud": j.loud, "motion": j.motion, "score": j.score, "mraw": x.get("mraw") or [99.0] * len(j.speech), "db": x["db"]}
+    a, b = q["start"], q["end"]
+    probs, fine = x["probs"], x.get("fine") or []
+    if q.get("probs"):                                 # the voices alone were heard: they say where someone talks
+        probs = [0.0] * int(round(a / talk.STEP)) + list(q["probs"])
+    if q.get("fx"):                                    # the effects alone: a hit is a hit, not a drum in the music
+        fine = [-90.0] * int(round(a / story.FINE)) + list(q["fx"])
+        floor = max(-45.0, _pct(q["fx"], 0.85))
+    else:
+        floor = _pct(fine, 0.8) if fine else 0.0
+    i0, i1 = int(a / HOP), max(int(a / HOP) + 1, int(b / HOP))
+    mr = [v for v in arrs["mraw"][i0:i1] if v]
+    still = max(story.STILL, _pct(mr, 0.1)) if mr else story.STILL
+    quiet = _pct(x["db"][i0:i1], 0.3) if x["db"][i0:i1] else -200.0
+    return story.read_clip((a, b), q["cuts"], probs, talk.STEP, fine, lambda name, p, r: j.mean(arrs[name], p, r), q["feats"], floor, still, quiet,
+                           lines=q.get("lines"), names=names, people=q.get("looks") or None, heard=q.get("heard"), moved=q.get("moved"),
+                           talkers=q.get("talkers") or (), seen=q.get("seen") or (), cast=q.get("cast"), line_worth=q.get("worth"))
+
+
 def covered_by(outer: Tuple[float, float], inner: Tuple[float, float]) -> bool:
     return inner[0] >= outer[0] - 0.3 and inner[1] <= outer[1] + 0.3
 
@@ -512,19 +583,21 @@ def clean_settings(raw: Any) -> Dict[str, Any]:
     lmin = max(10.0, min(lmax, lmin or lmax * 0.9))
     return {"shorts": max(1, min(MAX_SHORTS, shorts)), "lmin": round(lmin), "lmax": round(lmax),
             "versions": "odd" if raw.get("versions") == "odd" else "both", "mode": "clips" if raw.get("mode") == "clips" else "movie",
-            "ask": raw.get("ask") if raw.get("ask") in ("unsure", "always", "never") else "unsure"}
+            "ask": raw.get("ask") if raw.get("ask") in ("unsure", "always", "never") else "unsure", "split": raw.get("split") is not False}
 
 
-_COMMON = (("words", "Read what is said", 0.06), ("people", "Find the people", 0.08), ("hear", "Hear what happens", 0.03), ("speakers", "Who is talking", 0.08),
-           ("moves", "See what moves", 0.1), ("onscreen", "See what is on screen", 0.04), ("understand", "Understand the scenes", 0.03),
-           ("review", "Your choices", 0.01), ("edit", "Odd / Even", 0.01), ("sense1", "Make sense 1: mend the split", 0.02),
-           ("thin", "Every 4th second", 0.01), ("air", "Cut the dead air", 0.01), ("sense2", "Make sense 2: flow and story", 0.04),
-           ("check", "Viewer check", 0.02))
+_COMMON = (("voices", "Separate the voices", 0.9), ("words", "Read what is said", 0.08), ("meaning", "Weigh what is said", 0.01),
+           ("people", "Find the people", 0.055), ("who", "Who is who, and their faces", 0.05), ("hear", "Hear what happens", 0.006),
+           ("speakers", "Who is talking", 0.18), ("moves", "See what moves", 0.025), ("onscreen", "See what is on screen", 0.035),
+           ("understand", "Understand the scenes", 0.003), ("review", "Your choices", 0.002), ("edit", "Odd / Even", 0.002),
+           ("sense1", "Make sense 1: mend the split", 0.002), ("thin", "Every 4th second", 0.002), ("air", "Cut the dead air", 0.002),
+           ("sense2", "Make sense 2: flow and story", 0.002), ("direct", "The director: weigh the whole edit", 0.003),
+           ("second", "Second opinion", 0.002), ("timing", "Time every cut", 0.002), ("check", "Viewer check", 0.002))
 STEPS = {
-    "movie": (("listen", "Listen to the movie", 0.18), ("type", "Recognise the movie", 0.02),
-              ("scenes", "Find the scenes in the best parts", 0.52)) + _COMMON,
-    "clips": (("listen", "Listen to your clips", 0.2), ("type", "Recognise the movie", 0.02),
-              ("scenes", "Find the scenes", 0.5)) + _COMMON,
+    "movie": (("listen", "Listen to the movie", 0.06), ("type", "Recognise the movie", 0.01), ("skim", "See the whole movie at a glance", 0.11),
+              ("scenes", "Find the scenes in the best parts", 0.28)) + _COMMON,
+    "clips": (("listen", "Listen to your clips", 0.01), ("type", "Recognise the movie", 0.01),
+              ("scenes", "Find the scenes", 0.35)) + _COMMON,
 }
 
 
@@ -553,6 +626,12 @@ class Runs:
             if d.get("state") in ("running", "waiting", "review"):          # the app was closed while it was working
                 d.update(state="stopped", error="The app was closed while this was working. Press Run again.", ended=time.time())
                 self._write(d, must=False)
+            stuck = [v for v in (d.get("finals") or {}).values() if v.get("state") in ("running", "waiting")]
+            for v in stuck:
+                v.update(state="stopped", error="The app was closed while this was working. Press Make again.", ended=time.time())
+            if stuck:
+                self._write(d, must=False)
+        shutil.rmtree(self.folder / "work", ignore_errors=True)          # small copies left by a run that was cut off
 
     # -- files
     def path(self, rid: str) -> Path:
@@ -631,9 +710,9 @@ class Runs:
                     v = projs.get(vid)
                     if not v or (v.get("trashed") and not (d.get("trashed") and v.get("auto_trashed"))):
                         continue
-                    pc = project_mod.clean_project(v, 1e9)["pieces"]
+                    pc = v["pieces"]
                     vers.append({"id": vid, "name": v.get("name"), "version": v.get("version") or "",
-                                 "length": round(project_mod.step_length(pc), 2), "sections": sum(1 for p in pc if not p["off"])})
+                                 "length": round(self.state._length_of(v), 2), "sections": sum(1 for p in pc if not p.get("off"))})
                 if not clip and not vers:
                     continue
                 shorts.append(dict(s, name=(clip or {}).get("name") or s.get("name"), versions=vers,
@@ -642,13 +721,18 @@ class Runs:
             finals = {}
             for vid, rec in (d.get("finals") or {}).items():
                 ff, fe = self.final.progress(rec) if getattr(self, "final", None) else (0.0, None)
-                job = None
                 for key in ("render", "preview"):
-                    if rec.get(key):
-                        j = self.state.store.get(rec[key]) or {}
-                        rec = dict(rec, **{key + "_job": {"status": j.get("status"), "progress": j.get("progress"), "message": j.get("message")}})
+                    j = (self.state.store.get(rec[key]) or {}) if rec.get(key) else {}
+                    path = str(j.get("output_path") or "")
+                    fid = ""
+                    if j.get("status") == "done" and path and Path(path).is_file():
+                        fid = self.state.link_file(path)
+                    rec = dict(rec, **{key + "_job": {"id": rec.get(key), "status": j.get("status"), "progress": j.get("progress"),
+                                                      "message": j.get("message"), "error": j.get("error"), "file": fid} if j else None})
+                fp = projs.get(rec.get("project") or "")
+                rec["project_ok"] = bool(fp and not fp.get("trashed"))
+                rec.pop("trace", None)
                 finals[vid] = dict(rec, overall=round(ff, 4), eta=None if fe is None else round(fe))
-                del job
             out.append(dict(d, finals=finals, shorts=shorts, settings=clean_settings(d.get("settings")), overall=round(f, 4),
                             eta=None if eta is None else round(eta), now=time.time(), trashed=float(d.get("trashed") or 0)))
         return out
@@ -692,7 +776,7 @@ class Runs:
         d = {"id": rid, "name": label, "title": title, "year": year, "typed": bool(name.strip()), "source": source,
              "sources": [c["file"] for c in clips], "clips": clips, "hints": [str(h)[:120] for h in (hints or []) if str(h or "").strip()][:10], "movie": movie, "duration": duration, "settings": cfg,
              "state": "waiting", "error": "", "created": time.time(), "ended": 0, "kind": None,
-             "steps": [{"key": k, "name": n, "weight": w, "state": "waiting", "progress": 0.0, "note": ""} for k, n, w in STEPS[cfg["mode"]]],
+             "steps": [{"key": k, "name": n, "weight": w if k != "voices" or cfg.get("split") else 0.002, "state": "waiting", "progress": 0.0, "note": ""} for k, n, w in STEPS[cfg["mode"]]],
              "shorts": []}
         self._write(d)
         self._cancel[rid] = threading.Event()
@@ -715,6 +799,10 @@ class Runs:
         ev = self._cancel.get(rid)
         if ev:
             ev.set()
+        for vid, rec in (d.get("finals") or {}).items():
+            if rec.get("state") in ("running", "waiting") and getattr(self, "final", None):
+                self.final.stop(rid, vid)
+        d = self.load(rid)
         if d.get("state") in ("running", "waiting", "review"):
             d = self._update(rid, state="stopped", error="Stopped by you.", ended=time.time())
         return d
@@ -747,12 +835,13 @@ class Runs:
         return self._update(rid, name=film[:60], title=title, year=year, typed=True, kind=found)
 
     def _projects_of(self, d: Dict[str, Any]) -> List[str]:
-        return [x for s in d.get("shorts") or [] for x in [s.get("clip")] + list(s.get("versions") or []) if x]
+        return ([x for s in d.get("shorts") or [] for x in [s.get("clip")] + list(s.get("versions") or []) if x]
+                + [f["project"] for f in (d.get("finals") or {}).values() if f.get("project")])
 
     def delete(self, rid: str) -> bool:
         """Into the trash of Automation, with the projects it made (Restore brings both back). It is stopped first."""
         d = self.load(rid)
-        if d.get("state") in ("running", "waiting", "review"):
+        if d.get("state") in ("running", "waiting", "review") or any(f.get("state") in ("running", "waiting") for f in (d.get("finals") or {}).values()):
             d = self.stop(rid)
         st = self.state
         from .core.cache import atomic_write_json
@@ -852,7 +941,33 @@ class Runs:
                 self._step(rid, key, progress=round(max(0.0, min(1.0, f)), 4))
         return tick
 
+    def _each(self, rid: str, key: str, picks: List[Dict[str, Any]], cancel: threading.Event, fn: Callable[[Dict[str, Any], Callable[[float], None]], None],
+              note: Callable[[], str], without: str) -> None:
+        """One step over every picked part. What fails is said in the step's note (never hidden) and the run goes on without it."""
+        self._step(rid, key, state="running")
+        tick = self._ticker(rid, key)
+        need = sum(q["end"] - q["start"] for q in picks) or 1.0
+        done, why = 0.0, ""
+        for q in picks:
+            size = q["end"] - q["start"]
+            try:
+                fn(q, lambda f, d=done, n=size: tick(min(0.999, (d + max(0.0, min(1.0, f)) * n) / need)))
+            except Exception as exc:  # noqa: BLE001 - shown in the note
+                if not cancel.is_set():
+                    why = (getattr(exc, "message", None) or str(exc) or type(exc).__name__)[:140]
+            if cancel.is_set():
+                raise EditForgeError("Stopped.", "")
+            done += size
+        self._step(rid, key, state="done", progress=1.0, warn=bool(why), note=(f"This did not work ({why}): {without} " if why else "") + note())
+
     def _work(self, rid: str, cancel: threading.Event) -> None:
+        """The whole run. The small working copies are always cleared away at the end."""
+        try:
+            self._work_inside(rid, cancel)
+        finally:
+            shutil.rmtree(self.folder / "work" / rid, ignore_errors=True)
+
+    def _work_inside(self, rid: str, cancel: threading.Event) -> None:
         from .analysis import movietype, shots
         from .core.media import probe_media
         st = self.state
@@ -908,56 +1023,69 @@ class Runs:
         if cancel.is_set():
             raise EditForgeError("Stopped.", "")
 
-        # 3. scenes (and motion): only in the best parts of a movie; in every clip of your own
+        # 3. scenes: the best parts of a movie (by what it shows, sounds like and says); every clip of your own
+        from . import autoread as R
+        from .analysis import scan, transnet
+        lmin, lmax = float(cfg["lmin"]), float(cfg["lmax"])
+        picks: List[Dict[str, Any]] = []                  # {"item", "start", "end", "score", "feats", "cuts", "work"}
+        net = transnet.model_file(st.home) if transnet.available(st.home) else None
+        copies = self.folder / "work" / rid
+        glance: Dict[str, List[float]] = {}
+        if cfg["mode"] == "movie":
+            self._step(rid, "skim", state="running")
+            why = ""
+            try:
+                glance = R.skim(items[0], cancel, self._ticker(rid, "skim"))
+            except Exception as exc:  # noqa: BLE001 - said in the note; the sound alone then
+                if cancel.is_set():
+                    raise EditForgeError("Stopped.", "")
+                why = (getattr(exc, "message", None) or str(exc))[:140]
+            mins = lambda key, over: round(sum(1 for v in glance.get(key) or [] if v >= over) * HOP / 60, 1)
+            self._step(rid, "skim", state="done", progress=1.0, warn=bool(why),
+                       note=f"This did not work ({why}): the best parts are chosen by the sound." if why else
+                            f"{mins('action', 0.5)} min of action, {mins('feeling', 0.5)} of strong feeling, {mins('talk', 0.5)} of people talking, "
+                            f"{mins('text', 0.6)} of credits or titles (never used).")
         self._step(rid, "scenes", state="running")
         tick = self._ticker(rid, "scenes")
-        lmin, lmax = float(cfg["lmin"]), float(cfg["lmax"])
-        picks: List[Dict[str, Any]] = []                  # {"item", "start", "end", "score", "feats", "cuts"}
+        added = 0
         if cfg["mode"] == "movie":
             x = items[0]
             dur = x["info"].duration
             loud = normalise(x["db"])
             rough = Judged(x["speech"], loud, [0.0] * len(x["speech"]), x["probs"], weights)
+            blend(rough, glance)
             clip_len = min(dur, lmax / KEEP_SHARE * EXTRA)
-            whole = st.scenes.status(x["path"])          # the whole movie was looked at before (Separate scenes): use it
-            cands = choose_clips(rough, dur, cfg["shorts"] * CANDIDATES, clip_len, [])
+            cands = choose_clips(rough, dur, cfg["shorts"] + EXTRA_PARTS, clip_len, [])
             parts = merge_parts([(max(0.0, a - PAD), min(dur, b + PAD)) for a, b, _ in cands])
-            if whole.get("state") == "ready" and st.scenes.features(x["path"]) is not None:
-                feats_all = st.scenes.features(x["path"])
-                cuts_all = [float(c) for c in whole.get("scenes") or []]
-                x["mraw"] = motion_of(feats_all, len(x["speech"]))
-                motion = normalise(x["mraw"])
-                part_data = [(a, b, feats_all, [c for c in cuts_all if a <= c <= b]) for a, b in parts]
-                how = "the movie's saved scenes"
-                tick(1.0)
-            else:
-                need = sum(b - a for a, b in parts) or 1.0
-                got = 0.0
-                part_data = []
-                mot = [0.0] * len(x["speech"])
-                for a, b in parts:
-                    g0 = got
-                    pf = read_part(x["path"], a, b - a, cancel, lambda s, g=g0: tick(min(0.999, (g + s) / need)))
-                    got += b - a
-                    cuts = [t for t, _k in part_cuts(pf)]
-                    m = motion_of(pf, len(mot), a)
-                    for i in range(len(mot)):
-                        if m[i]:
-                            mot[i] = m[i]
-                    part_data.append((a, b, pf, cuts))
-                x["mraw"] = list(mot)
-                inside = [v for v in mot if v]
-                lo_m, hi_m = _pct(inside, 0.5), _pct(inside, 0.95)
-                motion = [max(0.0, min(1.5, (v - lo_m) / max(1e-6, hi_m - lo_m))) if v else 0.0 for v in mot]
-                how = f"{round(need / 60, 1)} of {round(dur / 60)} min looked at"
+            need = sum(b - a for a, b in parts) or 1.0
+            got = 0.0
+            part_data = []
+            mot = [0.0] * len(x["speech"])
+            for n, (a, b) in enumerate(parts):
+                g0, size = got, b - a
+                work = scan.work_copy(x["path"], a, b, copies / f"part-{n}.mp4", cancel, lambda f, g=g0, z=size: tick((g + 0.35 * f * z) / need))
+                feats, cuts, more = scan.cuts_of(work, net, cancel, lambda f, g=g0, z=size: tick((g + (0.35 + 0.65 * f) * z) / need))
+                pf = PartFeatures(feats.fps, feats.thumbs, feats.hist, work.offset)
+                added += more
+                got += size
+                m = motion_of(pf, len(mot), work.offset)
+                for i in range(len(mot)):
+                    if m[i]:
+                        mot[i] = m[i]
+                part_data.append((a, b, pf, cuts, work))
+            x["mraw"] = list(mot)
+            inside = [v for v in mot if v]
+            lo_m, hi_m = _pct(inside, 0.5), _pct(inside, 0.95)
+            motion = [max(0.0, min(1.5, (v - lo_m) / max(1e-6, hi_m - lo_m))) if v else 0.0 for v in mot]
             j = Judged(x["speech"], loud, motion, x["probs"], weights)
+            blend(j, glance)
             x["judged"] = j
             found = []
             for ca, cb, _ in cands:                       # each best part, inside the part of the movie that was read
                 a0, b0 = max(0.0, ca - PAD), min(dur, cb + PAD)
-                pa, pb, pf, cuts = next((p for p in part_data if p[0] <= a0 + 1e-6 and b0 <= p[1] + 1e-6), part_data[0])
+                pa, pb, pf, cuts, work = next((p for p in part_data if p[0] <= a0 + 1e-6 and b0 <= p[1] + 1e-6), part_data[0])
                 s, e, sc = best_window(j, a0, b0, clip_len, cuts)
-                found.append({"item": x, "start": s, "end": e, "score": sc, "feats": pf, "cuts": cuts})
+                found.append({"item": x, "start": s, "end": e, "score": sc, "feats": pf, "cuts": cuts, "work": work})
             found.sort(key=lambda q: -q["score"])
             for q in found:
                 if any(q["start"] < p["end"] and q["end"] > p["start"] for p in picks):
@@ -968,263 +1096,133 @@ class Runs:
             picks.sort(key=lambda q: q["start"])
             ncuts = sum(len([c for c in q["cuts"] if q["start"] < c < q["end"]]) for q in picks)
             note = (f"{len(picks)} part{'s' if len(picks) != 1 else ''} of about {round(clip_len / 60, 1)} min, {ncuts} scene changes "
-                    f"({how}).") + ("" if len(picks) >= cfg["shorts"] else f" The movie only has room for {len(picks)}.")
+                    f"({round(need / 60, 1)} of {round(dur / 60)} min looked at closely).") + ("" if len(picks) >= cfg["shorts"] else f" The movie only has room for {len(picks)}.")
         else:
             need = sum(x["info"].duration for x in items) or 1.0
             got = 0.0
-            for x in items:
-                g0 = got
-                du = x["info"].duration
-                pf = read_part(x["path"], 0.0, du, cancel, lambda s, g=g0: tick(min(0.999, (g + s) / need)))
+            for n, x in enumerate(items):
+                g0, du = got, x["info"].duration
+                work = scan.work_copy(x["path"], 0.0, du, copies / f"clip-{n}.mp4", cancel, lambda f, g=g0, z=du: tick((g + 0.35 * f * z) / need))
+                feats, cuts, more = scan.cuts_of(work, net, cancel, lambda f, g=g0, z=du: tick((g + (0.35 + 0.65 * f) * z) / need))
+                pf = PartFeatures(feats.fps, feats.thumbs, feats.hist, 0.0)
+                added += more
                 got += du
-                cuts = [t for t, _k in part_cuts(pf)]
                 x["mraw"] = motion_of(pf, len(x["speech"]))
-                motion = normalise(x["mraw"])
-                x["judged"] = Judged(x["speech"], normalise(x["db"]), motion, x["probs"], weights)
-                picks.append({"item": x, "start": 0.0, "end": round(du, 3), "score": x["judged"].at(0, du), "feats": pf, "cuts": cuts})
+                x["judged"] = Judged(x["speech"], normalise(x["db"]), normalise(x["mraw"]), x["probs"], weights)
+                picks.append({"item": x, "start": 0.0, "end": round(du, 3), "score": x["judged"].at(0, du), "feats": pf, "cuts": cuts, "work": work})
             ncuts = sum(len(q["cuts"]) for q in picks)
-            note = f"{ncuts + len(picks)} scenes in {len(picks)} clip{'s' if len(picks) != 1 else ''}."
+            note = f"{ncuts + len(picks)} shots in {len(picks)} clip{'s' if len(picks) != 1 else ''}."
         if not picks:
             raise EditForgeError("No good parts were found.", "Try a longer movie.")
-        # every hard cut that will be used is put on its exact frame (the fingerprints are 12 a second)
-        tick(0.999)
-        for q in picks:
-            exact = []
-            for c in q["cuts"]:
-                if q["start"] - 0.5 <= c <= q["end"] + 0.5:
-                    if cancel.is_set():
-                        raise EditForgeError("Stopped.", "")
-                    try:
-                        exact.append(shots.refine_cut(q["item"]["path"], c, radius=0.3))
-                    except Exception:  # noqa: BLE001 - the rough time is kept
-                        exact.append(c)
-            q["cuts"] = sorted(exact)
-        # every cut, also the soft ones (fades, dissolves) and fast ones: TransNetV2, in the app; both finders together
-        from .analysis import cutfinder
-        if cutfinder.available():
-            added, failed = 0, ""
-            need = sum(q["end"] - q["start"] for q in picks) or 1.0
-            done_s = 0.0
-            for q in picks:
-                d0 = done_s
-                try:
-                    found_ai = cutfinder.find(q["item"]["path"], q["start"], q["end"], cancel,
-                                              lambda f, d0=d0, q=q: self._step(rid, "scenes", progress=round(min(0.999, (d0 + f * (q["end"] - q["start"])) / need), 4)))
-                except Exception as exc:  # noqa: BLE001 - said in the note; the first finder's cuts are used
-                    found_ai, failed = None, str(exc)[:80]
-                if cancel.is_set():
-                    raise EditForgeError("Stopped.", "")
-                if found_ai:
-                    merged = cutfinder.merge(q["cuts"], [c for c in found_ai if q["start"] + 0.2 < c < q["end"] - 0.2])
-                    added += len(merged) - len(q["cuts"])
-                    q["cuts"] = merged
-                done_s += q["end"] - q["start"]
-            note += (f" The cut finder AI found {added} more cut{'s' if added != 1 else ''} (soft or fast ones)." if not failed else
-                     f" The cut finder AI failed ({failed}): the first finder's cuts are used.")
+        note += (f" The shot-change AI found {added} the plain look missed." if net is not None else
+                 " The shot-change AI is not on this computer: found by comparing pictures.")
         self._step(rid, "scenes", state="done", progress=1.0, note=note)
 
-        # 4. what is said: the movie's subtitles, a subtitle file, or speech to text
-        from .analysis import story, words as words_mod, people as people_mod
-        self._step(rid, "words", state="running")
-        tick = self._ticker(rid, "words")
+        # 4. the sound taken apart, then the words: the movie's subtitles, a subtitle file, or speech to text
+        from .analysis import story, director, words as words_mod, speech as speech_mod
+        from .analysis import talk as talk_mod
+        if cfg["split"]:
+            self._each(rid, "voices", picks, cancel, lambda q, t: R.split_voices(st, q, cancel, t),
+                       lambda: "Voices, music and effects apart: the words are heard without the music, the hits without the talk. Final uses the same split."
+                       if any(q.get("split") for q in picks) else "No sound to separate.", "the whole sound is used.")
+        else:
+            self._step(rid, "voices", state="done", progress=1.0, note="Off in this automation's settings: the whole sound is used.")
         kind = self.load(rid).get("kind") or {}
         names: List[str] = []
+        plot = ""
         if kind.get("how") == "wikipedia":
-            names = words_mod.key_names(movietype.plot(kind.get("page") or ""))
+            plot = movietype.plot(kind.get("page") or "") or ""
+            names = words_mod.key_names(plot)
             if names:
                 self._update(rid, kind=dict(kind, names=names[:12]))
         hows: Dict[str, int] = {}
-        nlines = 0
-        for n, q in enumerate(picks, 1):
-            if cancel.is_set():
-                raise EditForgeError("Stopped.", "")
+
+        def read_words(q: Dict[str, Any], tick: Callable[[float], None]) -> None:
             x = q["item"]
+            q["lines"] = []
             movie, parts = self._origin(x["file"]) if cfg["mode"] == "clips" else (None, None)
             if cfg["mode"] == "clips" and movie is None:
                 movie, parts, found = self._find_in_movies(x, d, cancel)
                 if found:
-                    hows["found"] = hows.get("found", 0) + 1
                     q["found"] = found
-            q["lines"], how = words_mod.get_lines(x["path"], q["start"], q["end"], movie=movie, parts=parts,
-                                                 cache_dir=self.folder / "cache", whisper=_whisper(cancel),
-                                                 fingerprint=st.fingerprint)
+            tick(0.1)
+            q["lines"], how = words_mod.get_lines(x["path"], q["start"], q["end"], movie=movie, parts=parts, cache_dir=self.folder / "cache",
+                                                 whisper=R.whisper_for(q, cancel), fingerprint=st.fingerprint)
             hows[how or "none"] = hows.get(how or "none", 0) + 1
-            nlines += len(q["lines"])
-            tick(n / len(picks))
-        src_note = {"subtitles": "from the movie's subtitles", "subtitle file": "from a subtitle file",
-                    "speech to text": "by speech to text", "none": "", "found": ""}
-        located = [q["found"] for q in picks if q.get("found")]
-        where = ", ".join(src_note[h] for h in hows if src_note.get(h))
-        self._step(rid, "words", state="done", progress=1.0,
-                   note=(f"{nlines} lines read {where}." if nlines else "No words found (no subtitles, no speech to text): judged by the sound.")
-                        + (f" Found in {located[0]}." if located else "")
-                        + (f" Story names: {', '.join(names[:4])}." if names else ""))
 
-        # 5. who is on screen: people and close-ups (emotion, Murch's first rule)
-        self._step(rid, "people", state="running")
-        tick = self._ticker(rid, "people")
-        need = sum(q["end"] - q["start"] for q in picks) or 1.0
-        done_s = 0.0
-        found_any = False
-        for q in picks:
-            d0 = done_s
-            q["looks"] = people_mod.look(q["item"]["path"], q["start"], q["end"], cancel,
-                                         lambda f, d0=d0, q=q: tick((d0 + f * (q["end"] - q["start"])) / need), st.home)
-            found_any = found_any or bool(q["looks"])
-            done_s += q["end"] - q["start"]
-        if cancel.is_set():
-            raise EditForgeError("Stopped.", "")
-        self._step(rid, "people", state="done", progress=1.0,
-                   note="People and close-ups found." if found_any else "The person finder is not on this computer yet (it needs internet once): skipped.")
+        def words_note() -> str:
+            nlines = sum(len(q["lines"]) for q in picks)
+            src_note = {"subtitles": "from the movie's subtitles", "subtitle file": "from a subtitle file", "speech to text": "by speech to text"}
+            where = ", ".join(src_note[h] for h in hows if h in src_note)
+            located = [q["found"] for q in picks if q.get("found")]
+            no = ("Nobody says anything that could be understood." if speech_mod.whisper_available() else
+                  "No subtitles, and speech to text is not on this computer: judged by the sound.")
+            return ((f"{nlines} lines read {where}." if nlines else no) + (f" Found in {located[0]}." if located else "")
+                    + (f" Story names: {', '.join(names[:4])}." if names else ""))
+        self._each(rid, "words", picks, cancel, read_words, words_note, "the scenes are judged without the words.")
+        self._each(rid, "meaning", picks, cancel, lambda q, t: R.meaning(q, plot, cancel, t),
+                   lambda: (f"{sum(1 for q in picks for v in q.get('worth') or [] if v >= 0.65)} of {sum(len(q['lines']) for q in picks)} lines carry the story"
+                            + (" (matched with the film's plot)." if plot else ".")) if any(q.get("worth") for q in picks) else
+                   "Too few lines, or not in English: judged by names, questions and shouts.", "judged by names, questions and shouts.")
 
-        # 5b. hear what happens: speech, music, gunshots, crashes, screams, laughter, silence (YAMNet, in the app)
-        from .analysis import hear as hear_mod, moves as moves_mod
-        self._step(rid, "hear", state="running")
-        tick = self._ticker(rid, "hear")
-        heard_n: Dict[str, int] = {}
-        if hear_mod.available():
-            for n, q in enumerate(picks, 1):
-                try:
-                    q["heard"] = hear_mod.listen(q["item"]["path"], q["start"], q["end"], cancel,
-                                                 lambda f, n=n: tick((n - 1 + f) / len(picks)))
-                except Exception as exc:  # noqa: BLE001 - said in the note, judged by loudness instead
-                    q["heard"], heard_n["failed"] = None, 1
-                    heard_n["why"] = str(exc)[:80]
-                if cancel.is_set():
-                    raise EditForgeError("Stopped.", "")
-                for g, vals in (q["heard"].groups.items() if q["heard"] else []):
-                    if g in ("action", "feeling", "music"):
-                        heard_n[g] = heard_n.get(g, 0) + sum(1 for v in vals if v >= (0.3 if g != "music" else 0.5))
-            self._step(rid, "hear", state="done", progress=1.0,
-                       note=("The sound namer failed (" + str(heard_n.get("why")) + "): judged by loudness. " if heard_n.get("failed") else "")
-                            + f"Named the sounds: {heard_n.get('action', 0)} moments of action (gunshots, crashes, screams...), "
-                            f"{heard_n.get('feeling', 0)} of feeling (laughter, crying, gasps), music in {round(heard_n.get('music', 0) * 0.48)} s.")
-        else:
-            self._step(rid, "hear", state="done", progress=1.0, note="The sound namer could not run here: judged by loudness.")
+        # 5. the pictures: who is there, who they are, what they feel, who talks, what moves, what it shows
+        self._each(rid, "people", picks, cancel, lambda q, t: R.people(q, st.home, cancel, t),
+                   lambda: "People and close-ups found." if any(q.get("looks") for q in picks) else
+                   "The person finder is not on this computer yet (it needs internet once): skipped.", "judged without it.")
 
-        # 5b2. who is talking: faces followed, lips matched to the sound (LR-ASD, in the app); only where someone talks
-        from .analysis import speaker as speaker_mod
-        self._step(rid, "speakers", state="running")
-        tick = self._ticker(rid, "speakers")
-        if speaker_mod.available():
-            seen_n, faces_n, sp_fail = 0, 0, ""
-            spans_all = []
-            for q in picks:
-                x = q["item"]
-                talk_spans = story.norm([(max(q["start"], a_ - 0.3), min(q["end"], b_ + 0.3))
-                                         for a_, b_ in _talk_spans(x["probs"], _talk_step(), q["start"], q["end"])])
-                merged: List[Tuple[float, float]] = []
-                for a_, b_ in talk_spans:
-                    if merged and a_ - merged[-1][1] < 1.0:
-                        merged[-1] = (merged[-1][0], b_)
-                    else:
-                        merged.append((a_, b_))
-                spans_all.append((q, merged))
-            need = sum(b_ - a_ for _q, m in spans_all for a_, b_ in m) or 1.0
-            done_s = 0.0
-            for q, merged in spans_all:
-                q["talkers"] = []
-                for a_, b_ in merged:
-                    d0 = done_s
-                    try:
-                        tk = speaker_mod.find(q["item"]["path"], a_, b_, q["cuts"], cancel,
-                                              lambda f, d0=d0, a_=a_, b_=b_: tick((d0 + f * (b_ - a_)) / need))
-                    except Exception as exc:  # noqa: BLE001 - said in the note
-                        tk, sp_fail = None, str(exc)[:80]
-                    if cancel.is_set():
-                        raise EditForgeError("Stopped.", "")
-                    if tk is not None:
-                        q["talkers"].append(tk)
-                        faces_n += len(tk.faces)
-                        seen_n += sum(1 for v in tk.talker if v >= 0)
-                    done_s += b_ - a_
-            self._step(rid, "speakers", state="done", progress=1.0,
-                       note=(f"Who is talking failed ({sp_fail}). " if sp_fail else "")
-                            + f"{faces_n} faces followed; someone is seen talking for {round(seen_n / 25)} s (the rest: voices off screen).")
-        else:
-            self._step(rid, "speakers", state="done", progress=1.0, note="The face finder is not on this computer: who talks is not known.")
+        def who_note() -> str:
+            casts = [q["cast"] for q in picks if q.get("cast") and q["cast"].faces]
+            if not casts:
+                return "No faces big enough to tell apart."
+            mains = max(sum(1 for v in c.share.values() if v >= 0.2) for c in casts)
+            feel: Dict[str, int] = {}
+            for c in casts:
+                for f in c.faces:
+                    if f.strength >= 0.4:
+                        feel[f.feeling] = feel.get(f.feeling, 0) + 1
+            top = ", ".join(k for k, _ in sorted(feel.items(), key=lambda kv: -kv[1])[:3])
+            return f"{mains} main character{'s' if mains != 1 else ''}." + (f" Faces show: {top}." if top else "")
+        self._each(rid, "who", picks, cancel, lambda q, t: R.who(q, cancel, t), who_note, "main characters are not known.")
 
-        # 5c. see what moves: optical flow, the camera's own move taken out (a pan over an empty room is not action)
-        self._step(rid, "moves", state="running")
-        tick = self._ticker(rid, "moves")
-        if moves_mod.available():
-            need = sum(q["end"] - q["start"] for q in picks) or 1.0
-            done_s = 0.0
-            moved_fail = ""
-            for q in picks:
-                d0 = done_s
-                try:
-                    q["moved"] = moves_mod.look(q["item"]["path"], q["start"], q["end"], q["cuts"], cancel,
-                                                lambda f, d0=d0, q=q: tick((d0 + f * (q["end"] - q["start"])) / need))
-                except Exception as exc:  # noqa: BLE001 - said in the note, judged by picture change instead
-                    q["moved"] = None
-                    moved_fail = str(exc)[:80]
-                if cancel.is_set():
-                    raise EditForgeError("Stopped.", "")
-                done_s += q["end"] - q["start"]
-            self._step(rid, "moves", state="done", progress=1.0,
-                       note=("Optical flow failed (" + moved_fail + "): judged by picture change." if moved_fail else
-                             "What moves in the picture found (the camera's own move left out)."))
-        else:
-            self._step(rid, "moves", state="done", progress=1.0, note="Optical flow is not on this computer: judged by picture change.")
+        def heard_note() -> str:
+            n = {g: sum(1 for q in picks if q.get("heard") for v in q["heard"].groups.get(g, []) if v >= lim)
+                 for g, lim in (("action", 0.3), ("feeling", 0.3), ("music", 0.5))}
+            return (f"{n['action']} moments of action (gunshots, crashes, screams...), {n['feeling']} of feeling (laughter, crying, gasps), "
+                    f"music for {round(n['music'] * 0.48)} s.") if any(q.get("heard") for q in picks) else "Judged by loudness."
+        self._each(rid, "hear", picks, cancel, lambda q, t: R.hear(q, cancel, t), heard_note, "judged by loudness.")
+        self._each(rid, "speakers", picks, cancel, lambda q, t: R.speakers(q, cancel, t),
+                   lambda: f"{sum(len(t.faces) for q in picks for t in q.get('talkers') or [])} faces followed; someone is seen talking for "
+                           f"{round(sum(1 for q in picks for t in q.get('talkers') or [] for v in t.talker if v >= 0) / 25)} s (the rest: voices off screen).",
+                   "who talks is not known.")
+        self._each(rid, "moves", picks, cancel, lambda q, t: R.moves(q, cancel, t),
+                   lambda: "What moves in the picture found (the camera's own move left out)." if any(q.get("moved") for q in picks) else
+                   "Judged by picture change.", "judged by picture change.")
 
-        # 5d. what is on screen: CLIP on one picture a shot (two for long shots): a fight, a kiss, talk, credits...
-        from .analysis import onscreen as onscreen_mod
-        self._step(rid, "onscreen", state="running")
-        tick = self._ticker(rid, "onscreen")
-        if onscreen_mod.available():
+        def seen_note() -> str:
             kinds: Dict[str, int] = {}
-            fail = ""
-            for n, q in enumerate(picks, 1):
-                edges = [q["start"]] + [c for c in q["cuts"] if q["start"] < c < q["end"]] + [q["end"]]
-                times = []
-                for a_, b_ in zip(edges, edges[1:]):
-                    if b_ - a_ < 0.3:
-                        continue
-                    times += [a_ + (b_ - a_) / 2] if b_ - a_ < 4 else [a_ + (b_ - a_) / 3, a_ + 2 * (b_ - a_) / 3]
-                try:
-                    res = onscreen_mod.look(q["item"]["path"], times, cancel, lambda f, n=n: tick((n - 1 + f) / len(picks))) or []
-                except Exception as exc:  # noqa: BLE001 - said in the note
-                    res, fail = [], str(exc)[:80]
-                if cancel.is_set():
-                    raise EditForgeError("Stopped.", "")
-                q["seen"] = list(zip(times, res))
-                for x_ in res:
-                    g = max(x_["groups"], key=x_["groups"].get)
+            for q in picks:
+                for _t, res in q.get("seen") or []:
+                    g = max(res["groups"], key=res["groups"].get)
                     kinds[g] = kinds.get(g, 0) + 1
-            words_ = {"action": "action", "feeling": "feeling", "talk": "talking", "spectacle": "big views", "empty": "empty", "text": "credits or logos"}
-            self._step(rid, "onscreen", state="done", progress=1.0,
-                       note=(f"Seeing failed ({fail}). " if fail else "") + "Pictures: " +
-                            ", ".join(f"{v} {words_[k]}" for k, v in sorted(kinds.items(), key=lambda kv: -kv[1])) + ".")
-        else:
-            self._step(rid, "onscreen", state="done", progress=1.0, note="The picture reader is not on this computer.")
+            words_ = {"action": "action", "feeling": "feeling", "talk": "talking", "spectacle": "big views", "detail": "details", "empty": "empty",
+                      "text": "credits or titles"}
+            return "Pictures: " + ", ".join(f"{v} {words_[k]}" for k, v in sorted(kinds.items(), key=lambda kv: -kv[1])) + "." if kinds else ""
+        self._each(rid, "onscreen", picks, cancel, lambda q, t: R.onscreen(q, cancel, t), seen_note, "judged without it.")
 
         # 6. understand the scenes: shots, places, lines, questions and answers, hits, dead shots, importance
         self._step(rid, "understand", state="running")
         tick = self._ticker(rid, "understand")
         tot: Dict[str, int] = {}
         for n, q in enumerate(picks, 1):
-            x, j = q["item"], q["item"]["judged"]
-            arrs = {"talk": j.speech, "loud": j.loud, "motion": j.motion, "score": j.score, "mraw": x.get("mraw") or [99.0] * len(j.speech),
-                    "db": x["db"]}
-            fine = x.get("fine") or []
-            floor = _pct(fine, 0.8) if fine else 0.0
-            i0, i1 = int(q["start"] / HOP), max(int(q["start"] / HOP) + 1, int(q["end"] / HOP))
-            mr = [v for v in arrs["mraw"][i0:i1] if v]
-            still = max(story.STILL, _pct(mr, 0.1)) if mr else story.STILL
-            quiet = _pct(x["db"][i0:i1], 0.3) if x["db"][i0:i1] else -200.0
-            q["reading"] = story.read_clip((q["start"], q["end"]), q["cuts"], x["probs"], _talk_step(), fine,
-                                           lambda name, a, b, arrs=arrs, j=j: j.mean(arrs[name], a, b), q["feats"], floor, still, quiet,
-                                           lines=q["lines"], names=names, people=q["looks"] or None,
-                                           heard=q.get("heard"), moved=q.get("moved"), talkers=q.get("talkers") or (), seen=q.get("seen") or ())
+            q["reading"] = understand(q, names)
             for key, v in q["reading"].counts().items():
                 tot[key] = tot.get(key, 0) + v
             tick(n / len(picks))
         if os.environ.get("EDITFORGE_DEBUG_READING"):          # for checking the app's judgement (tests, support)
             dump = [{"span": q["reading"].span, "air": q["reading"].air, "act": q["reading"].act,
-                     "units": [[u.kind, u.span, u.core] for u in q["reading"].units],
-                     "shots": [{k: getattr(sh, k) for k in ("span", "scene", "dead", "act", "subject", "action", "reaction", "people",
-                                                             "close", "importance", "opening", "seen_talk", "kind", "credits")} for sh in q["reading"].shots]} for q in picks]
+                     "units": [[u.kind, u.span, u.core, u.weight] for u in q["reading"].units], "lines": [[l.start, l.end, l.text] for l in q["reading"].lines],
+                     "shots": [{k: getattr(sh, k) for k in ("span", "scene", "dead", "act", "subject", "action", "reaction", "people", "main", "face",
+                                                             "close", "importance", "opening", "seen_talk", "kind", "credits", "again")} for sh in q["reading"].shots]} for q in picks]
             (self.folder / f"{rid}.reading.json").write_text(json.dumps(dump), encoding="utf-8")
         air_s = sum(e - s_ for q in picks for s_, e in q["reading"].air)
         reacts = sum(1 for q in picks for sh in q["reading"].shots if sh.reaction)
@@ -1268,6 +1266,7 @@ class Runs:
                 if choices[r_["id"]] == "skip" and not r_["sure"]:
                     choices[r_["id"]] = "keep"
         counts = {v: list(choices.values()).count(v) for v in ("must", "keep", "skip")}
+        too_much = False
         for k, q in enumerate(picks, 1):
             r_ = q["reading"]
             q["protect"], q["banned"] = [], []
@@ -1278,11 +1277,14 @@ class Runs:
                 elif c == "must":
                     if how == "your choices":            # you said so: the whole scene
                         q["protect"].append(pl.span)
-                    else:                                # the app thinks so: what is said and the hits in it
-                        q["protect"] += [u.span for u in r_.units if covered_by(pl.span, u.span) and u.kind in ("exchange", "sentence", "beat")]
+                    else:                                # the app thinks so: the strongest of what is said and hit in it
+                        q["wish"] = q.get("wish", []) + [u for u in r_.units if covered_by(pl.span, u.span)]
             q["banned"] += [sh.span for sh in r_.shots if sh.credits]   # credits, logos: never (with the words under them)
+            q["protect"], less = fit_protect(r_, q["protect"], q.pop("wish", []), lmax)
+            too_much = too_much or less
         self._step(rid, "review", state="done", progress=1.0,
-                   note=f"{counts['must']} must keep, {counts['keep']} keep, {counts['skip']} skip ({how}). {plan_note}")
+                   note=f"{counts['must']} must keep, {counts['keep']} keep, {counts['skip']} skip ({how}). {plan_note}"
+                        + (" Your must-keep scenes are longer than the short: their strongest parts are kept." if too_much else ""))
 
         # 8. the pattern, with 'make it make sense' after each cutting step
         self._step(rid, "edit", state="running")
@@ -1341,10 +1343,10 @@ class Runs:
             if cancel.is_set():
                 raise EditForgeError("Stopped.", "")
             q = w["q"]
-            kept = [(p["start"], p["end"]) for p in w["thinned"] if not p.get("off")]
+            w["pattern"] = [(p["start"], p["end"]) for p in w["thinned"] if not p.get("off")]
             w["removed"] = [(p["start"], p["end"]) for p in w["thinned"] if p.get("off")]
-            w["kept"], w["notes"] = story.plan(q["reading"], kept, w["removed"], lmin, lmax, q["protect"],
-                                               q["banned"] + story.sub(q["reading"].air, q["protect"]))
+            w["out"] = q["banned"] + story.sub(q["reading"].air, q["protect"])
+            w["kept"], w["notes"] = story.plan(q["reading"], w["pattern"], w["removed"], lmin, lmax, q["protect"], w["out"])
             for key in sums:
                 sums[key] += int(w["notes"].get(key) or 0)
             tick(n / len(work))
@@ -1353,7 +1355,55 @@ class Runs:
                         f"{sums['dead']} dead shots and {sums['flashes']} flashes out, {sums['openings']} scene openings back; "
                         f"story: {sums['hook']} weak start and {sums['ending']} weak end piece(s) cut.")
 
-        # 9. the viewer check, and save
+        # 9. the director: of every way to pick the pieces that fits the length, the one with the highest score
+        self._step(rid, "direct", state="running")
+        tick = self._ticker(rid, "direct")
+        choices_n = 0
+        for n, w in enumerate(work, 1):
+            if cancel.is_set():
+                raise EditForgeError("Stopped.", "")
+            q = w["q"]
+            first = next((o for o in work[:n - 1] if o["q"] is q), None)          # this clip's other version: this one must differ
+            w["directed"], info = director.direct(q["reading"], w["pattern"], w["removed"], lmin, lmax, BEST, q["protect"], w["out"],
+                                                  first["kept"] if first else ())
+            w["marks"] = (director.judge(q["reading"], w["kept"], lmin, lmax, BEST), director.judge(q["reading"], w["directed"], lmin, lmax, BEST))
+            a_, b_ = w["marks"]
+            same = story.total(story.inter(w["kept"], first["kept"])) / max(1.0, story.total(w["kept"])) if first else 0.0
+            w["by"] = "director" if w["directed"] and (b_["mark"] >= a_["mark"] or same > 0.6) else "steps"
+            if w["by"] == "director":
+                w["kept"] = w["directed"]
+                w["notes"].update(story.check(q["reading"], w["kept"], lmin, lmax), by="director")
+            w["mark"] = b_ if w["by"] == "director" else a_
+            choices_n += info["atoms"]
+            tick(n / len(work))
+        self._step(rid, "direct", state="done", progress=1.0,
+                   note=f"{choices_n} pieces weighed together: what is said, who is seen, what happens, the start, the end, the pace and the length.")
+
+        # 10. a second opinion: both edits got an honest mark; the better one stays (and Even must not be Odd again)
+        self._step(rid, "second", state="running")
+        wins = sum(1 for w in work if w["by"] == "director")
+        pairs = [(w, next(o for o in work if o["q"] is w["q"])) for w in work]
+        alike = [story.total(story.inter(w["kept"], o["kept"])) / max(1.0, story.total(w["kept"])) for w, o in pairs if o is not w]
+        self._step(rid, "second", state="done", progress=1.0,
+                   note="; ".join(f"{w['label']}: step by step {w['marks'][0]['mark']}, whole edit {w['marks'][1]['mark']}" for w in work[:6])
+                        + f" (marks out of 100). {wins} of {len(work)} came from the director."
+                        + (f" Odd and Even share {round(100 * sum(alike) / len(alike))} % of their seconds." if alike else ""))
+
+        # 11. where exactly each cut falls
+        self._step(rid, "timing", state="running")
+        timed = {"breath": 0, "quiet": 0}
+        for w in work:
+            fine = w["q"]["item"].get("fine") or []
+            k2, n2 = director.time_cuts(w["q"]["reading"], w["kept"], fine, lmax, w["out"])
+            if director.judge(w["q"]["reading"], k2, lmin, lmax, BEST)["mark"] >= w["mark"]["mark"] - 1:      # never at the edit's cost
+                w["kept"] = k2
+                for key in timed:
+                    timed[key] += n2[key]
+            w["mark"] = director.judge(w["q"]["reading"], w["kept"], lmin, lmax, BEST)
+        self._step(rid, "timing", state="done", progress=1.0,
+                   note=f"{timed['breath']} faces held a moment after their line, {timed['quiet']} cuts moved to a quiet moment (no chopped sounds).")
+
+        # 12. the viewer check, and save
         self._step(rid, "check", state="running")
         tick = self._ticker(rid, "check")
         found: Dict[str, int] = {}
@@ -1374,8 +1424,11 @@ class Runs:
             for it in issues:
                 key = re.sub(r"^\d+\s*|\(\d+ s\)|\d+ s: ", "", it).strip()
                 found[key] = found.get(key, 0) + 1
-            q["entry"]["notes"][w["label"].lower()] = dict(nt, length=length, scenes=len([p for p in pieces if not p["off"]]), issues=issues)
+            q["entry"]["notes"][w["label"].lower()] = dict(nt, length=length, scenes=len([p for p in pieces if not p["off"]]), issues=issues,
+                                                           mark=w["mark"]["mark"], parts=w["mark"]["parts"])
             if w is work[-1] or work[n]["q"] is not q:
+                got_ = {k_: v_["mark"] for k_, v_ in q["entry"]["notes"].items()}
+                q["entry"]["best"] = max(got_, key=lambda k_: got_[k_]) if len(got_) > 1 else ""
                 with self._file_lock:
                     dd = self.load(rid)
                     dd["shorts"].append(q["entry"])
@@ -1525,17 +1578,3 @@ class Runs:
         p = self.state.load_project(pid)
         p["auto"] = rid
         atomic_write_json(self.state.project_path(pid), p)
-
-
-def _talk_spans(probs: Sequence[float], step: float, a: float, b: float) -> List[Tuple[float, float]]:
-    """Where speech is heard in a..b (the voice detector's probabilities above one half), as spans."""
-    out: List[Tuple[float, float]] = []
-    i0, i1 = max(0, int(a / step)), min(len(probs), int(b / step) + 1)
-    for i in range(i0, i1):
-        if probs[i] > 0.5:
-            t = i * step
-            if out and t - out[-1][1] <= step * 1.5:
-                out[-1] = (out[-1][0], t + step)
-            else:
-                out.append((t, t + step))
-    return [sp for sp in out if sp[1] - sp[0] >= 0.3]

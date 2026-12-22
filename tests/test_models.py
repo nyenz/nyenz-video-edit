@@ -7,24 +7,12 @@ import subprocess
 
 import pytest
 
-from editforge.analysis import cutfinder, onscreen, sharpen, speaker
+from editforge.analysis import onscreen, sharpen, speaker
 
 
 def ff():
     from editforge.core.ffmpeg import get_tools
     return get_tools().ffmpeg
-
-
-def test_cut_finder_finds_hard_cuts_and_merges_with_the_first_finder(tmp_path):
-    if not cutfinder.available():
-        pytest.skip("onnxruntime not here")
-    v = tmp_path / "c.mp4"
-    subprocess.run([ff(), "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=25:d=3", "-f", "lavfi", "-i",
-                    "mandelbrot=s=320x180:r=25", "-filter_complex", "[1]trim=0:3,setpts=PTS-STARTPTS[b];[0][b]concat=n=2:v=1",
-                    "-pix_fmt", "yuv420p", str(v)], check=True)
-    cuts = cutfinder.find(str(v), 0.0, 6.0)
-    assert cuts is not None and any(abs(c - 3.0) < 0.1 for c in cuts), cuts
-    assert cutfinder.merge([3.0, 10.0], [3.04, 6.0]) == [3.0, 6.0, 10.0]
 
 
 def test_mfcc_matches_python_speech_features_shape_and_scale():

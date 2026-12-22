@@ -11,10 +11,6 @@
   (https://huggingface.co/audiojs/yamnet), Apache License 2.0 (`yamnet.LICENSE`). SHA-256
   0a1f3b050ebfdfa651e78fb12714c3c1fe750ceebd58529818a1ddddec515688. `yamnet_labels.txt` holds its class names in order.
   Used by Automation's "Hear what happens": speech, music, gunshots, explosions, screams, crashes, laughter, silence.
-* `transnetv2.onnx`: TransNetV2 (Tomáš Souček and Jakub Lokoč, https://github.com/soCzech/TransNetV2), the shot
-  boundary network, as converted to ONNX by elya5 (https://huggingface.co/elya5/transnetv2), MIT License
-  (`transnetv2.LICENSE`). SHA-256 c4d54a682bace32f25136ef83ca2c9d403e8f8193775efeb995172a0d95a8e0c.
-  Used by Automation's "Find the scenes": every cut, hard or soft (fades, dissolves), on its exact frame.
 * `yunet.onnx`: YuNet face detector (Shiqi Yu, OpenCV Zoo `face_detection_yunet_2023mar`), MIT License (`yunet.LICENSE`).
   SHA-256 8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4. Finds the faces for "Who is talking".
 * `lrasd_audio_frontend.onnx`, `lrasd_visual_frontend.onnx`, `lrasd_av_backend.onnx`: LR-ASD / Light-ASD active speaker
@@ -26,3 +22,16 @@
 * `realesr_general_x4v3.onnx`: Real-ESRGAN realesr-general-x4v3 (Xintao Wang et al., BSD 3-Clause,
   `realesrgan.LICENSE`). SHA-256 09b757accd747d7e423c1d352b3e8f23e77cc5742d04bae958d4eb8082b76fa4. Used by Export's
   "Sharpen the picture".
+* `sface.onnx`: SFace face recognition (Yaoyao Zhong et al., OpenCV Zoo `face_recognition_sface_2021dec`, 8-bit), Apache
+  License 2.0 (`apache-2.0.LICENSE`). SHA-256 2b0e941e6f16cc048c20aee0c8e31f569118f65d702914540f7bfdc14048d78a.
+  Used by Automation's "Who is who": the same face in different shots, so the main characters are known.
+* `expression.onnx`: facial expression recognition (OpenCV Zoo `facial_expression_recognition_mobilefacenet_2022july`),
+  Apache License 2.0. SHA-256 4f61307602fc089ce20488a31d4e4614e3c9753a7d6c41578c854858b183e1a9. Used by "Who is who":
+  what a face shows (anger, fear, joy, sadness, surprise).
+* `minilm.onnx`, `minilm_vocab.txt`: all-MiniLM-L6-v2 (sentence-transformers, 8-bit), Apache License 2.0. SHA-256
+  afdb6f1a0e45b715d0bb9b11772f032c399babd23bfc31fed1c170afc848bdb1. Used by "What the words mean" (English only).
+* `selftest_speech.flac`: six seconds of real speech (from Silero VAD's test file, MIT, see `silero_vad.LICENSE`). The
+  app's own check (`--selftest`) runs every AI reader on it.
+
+TransNetV2 (every cut, hard or soft; MIT) is not in this folder: the installer puts it, Whisper and the voice splitter in
+the app's own models folder (see `editforge/modelpack.py`).

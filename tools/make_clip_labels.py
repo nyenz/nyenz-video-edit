@@ -1,6 +1,6 @@
 """Builds editforge/models/clip_labels.json: CLIP text embeddings for the scene kinds Automation looks for (run once)."""
-import json, re, sys, numpy as np, onnxruntime as o
-tok = json.load(open("/tmp/m/clip/tokenizer.json"))
+import json, os, re, sys, numpy as np, onnxruntime as o
+tok = json.load(open(os.environ.get("CLIP_DIR","clip")+"/tokenizer.json"))
 vocab = tok["model"]["vocab"]; merges = tok["model"]["merges"]
 merges = [tuple(m.split(" ")) if isinstance(m, str) else tuple(m) for m in merges]
 rank = {m: i for i, m in enumerate(merges)}
@@ -28,18 +28,23 @@ def encode(text):
     return ids + [49407]
 assert encode("a photo of a cat") == [49406, 320, 1125, 539, 320, 2368, 49407], encode("a photo of a cat")
 GROUPS = {
-  "action": ["a fist fight", "a gunfight", "an explosion", "a car chase", "people running fast", "a sword fight", "a car crash", "soldiers in battle", "a monster attacking"],
-  "feeling": ["a person crying", "a person laughing", "a couple kissing", "an angry person shouting", "a terrified face", "a shocked face"],
+  "action": ["a fist fight", "a gunfight", "a person aiming a gun", "an explosion", "a car chase", "people running away", "a sword fight", "a car crash", "soldiers in battle", "a monster attacking", "a person falling"],
+  "feeling": ["a person crying", "a person laughing", "a couple kissing", "an angry person shouting", "a terrified face", "a shocked face", "a person in pain"],
   "talk": ["two people talking", "a close-up of a face", "a group of people talking", "a person speaking"],
-  "spectacle": ["a vast landscape", "a city skyline at night", "a spaceship in space", "a huge creature", "a fire burning", "a storm"],
-  "empty": ["a black screen", "a plain grey screen", "an empty room", "an empty corridor", "a plain wall", "an empty sky", "a blurry out of focus frame", "a dark frame"],
+  "spectacle": ["a vast landscape", "a city skyline", "a spaceship", "a giant robot", "a huge creature", "a fire burning", "a storm", "glowing special effects"],
+  "detail": ["a close-up of an object", "a close-up of hands", "a computer or a machine", "a building from outside", "a person walking alone", "a person sitting or lying down", "a vehicle", "an animal"],
+  "empty": ["a black screen", "a plain grey screen", "an empty room with nobody in it", "an empty corridor", "an empty sky"],
   "text": ["end credits text on a black screen", "a film studio logo", "a title card with words"],
 }
-s = o.InferenceSession("/tmp/m/clip/text_model.onnx")
-out = {"prompt": "a movie scene of {}", "groups": {}, "labels": [], "embeds": []}
+PROMPTS = ["a movie scene of {}", "a film still of {}", "a photo of {}"]
+s = o.InferenceSession(os.environ.get("CLIP_DIR","clip")+"/text_model.onnx")
+out = {"prompt": PROMPTS, "groups": {}, "labels": [], "embeds": []}
 for g, labels in GROUPS.items():
     for l in labels:
-        e = s.run(None, {"input_ids": np.array([encode(f"a movie scene of {l}")], np.int64)})[0][0]
+        e = 0
+        for pr in PROMPTS:                            # several ways of saying it, averaged (as CLIP's authors do)
+            v = s.run(None, {"input_ids": np.array([encode(pr.format(l))], np.int64)})[0][0]
+            e = e + v / np.linalg.norm(v)
         e = e / np.linalg.norm(e)
         out["labels"].append(l); out["groups"][l] = g; out["embeds"].append([round(float(v), 5) for v in e])
 json.dump(out, open(sys.argv[1], "w"))

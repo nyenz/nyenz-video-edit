@@ -1,0 +1,237 @@
+"""Automation's readers: each looks at or listens to one picked part ("pick") in one way and puts what it found into it.
+
+A pick is a dict: item (the video: file, path, info, probs, fine, db...), start, end (the video's seconds), cuts, feats, and
+work (analysis.scan.Work: the small working copy every picture reader looks at; its own time starts at work.offset).
+Every reader takes (pick, tick) and may raise: the caller says so in the step's note and goes on without it.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+from .core.errors import EditForgeError
+
+Tick = Callable[[float], None]
+
+
+def _in(q: Dict[str, Any]) -> Tuple[str, float, float, float]:
+    """(the file to look at, start and end in ITS time, what to add to its times)."""
+    w = q["work"]
+    return w.path, max(0.0, q["start"] - w.offset), max(0.05, q["end"] - w.offset), w.offset
+
+
+# ------------------------------------------------------------------------------------------------ sound
+def split_voices(state: Any, q: Dict[str, Any], cancel: threading.Event, tick: Tick) -> None:
+    """The part's sound split into voices, music and effects (kept: Final uses the same split). Then the voices alone say
+    where someone talks, and the effects alone where something hits: music no longer hides or fakes either."""
+    import numpy as np
+    from .analysis import talk
+    x = q["item"]
+    if not x["info"].has_audio:
+        return
+    fp = state.fingerprint(x["path"])
+    hit = state.splitter.store.find(fp, q["start"], q["end"])
+    while hit is None:
+        job = state.splitter.start(x["path"], q["start"], q["end"], "fast")
+        mine = job.get("source") == x["path"] and abs(float(job.get("start") or 0) - q["start"]) < 0.05
+        while job.get("state") in ("downloading", "running"):
+            if cancel.is_set():
+                if mine:
+                    state.splitter.cancel()
+                raise EditForgeError("Stopped.", "")
+            if mine:
+                tick(0.95 * float(job.get("progress") or 0))
+            time.sleep(0.5)
+            job = state.splitter.status()
+        hit = state.splitter.store.find(fp, q["start"], q["end"])
+        if hit is None and mine:                        # it was our turn and nothing came out (someone else's split: ours is next)
+            raise EditForgeError(str(job.get("error") or "The sound could not be split."), "")
+    q["split"] = hit["id"]
+    q["stems"] = {"start": float(hit["start"]), "files": hit["files"]}
+    a, n = q["start"] - float(hit["start"]), q["end"] - q["start"]
+    voices = talk.read_audio(hit["files"]["voices"], a, n)
+    q["probs"] = [float(v) for v in talk.Listener().probs(voices)]        # from q["start"], talk.STEP each
+    fx = talk.read_audio(hit["files"]["effects"], a, n)
+    per = int(round(0.05 * talk.SR))
+    use = len(fx) // per * per
+    if use:
+        q["fx"] = (20 * np.log10(np.maximum(np.sqrt((fx[:use].astype(np.float64).reshape(-1, per) ** 2).mean(axis=1)), 1e-5))).tolist()
+    tick(1.0)
+
+
+def whisper_for(q: Dict[str, Any], cancel: threading.Event) -> Optional[Callable[[str, float, float], List[Any]]]:
+    """Speech to text for a pick. When the sound was split, both the whole sound and the voices alone are read, and stretch by
+    stretch the surer reading is kept (word mistakes on a real film: 0.29 and 0.30 alone, 0.22 together; on an old noisy film
+    the voices alone lost half of the talk). None when Whisper is not on this computer."""
+    from .analysis import speech
+    if not speech.whisper_available():
+        return None
+
+    def run(path: str, a: float, b: float) -> List[Any]:
+        whole = speech.listen_part(path, a, b, cancel=cancel)
+        st = q.get("stems")
+        if not st:
+            return whole
+        t0 = st["start"]
+        return speech.best_of(whole, speech.listen_part(st["files"]["voices"], a - t0, b - t0, move=t0, cancel=cancel, gentle=False))
+    return run
+
+
+def meaning(q: Dict[str, Any], plot: str, cancel: threading.Event, tick: Tick) -> None:
+    from .analysis import meaning as M
+    lines = q.get("lines") or []
+    q["worth"] = M.weigh([l.text for l in lines], plot, cancel) if len(lines) >= 2 else None
+    tick(1.0)
+
+
+def hear(q: Dict[str, Any], cancel: threading.Event, tick: Tick) -> None:
+    from .analysis import hear as H
+    q["heard"] = H.listen(q["item"]["path"], q["start"], q["end"], cancel, tick)
+
+
+# ------------------------------------------------------------------------------------------------ pictures
+def shots_of(q: Dict[str, Any]) -> List[Tuple[float, float]]:
+    edges = [q["start"]] + [c for c in q["cuts"] if q["start"] + 0.05 < c < q["end"] - 0.05] + [q["end"]]
+    return list(zip(edges, edges[1:]))
+
+
+def looks(q: Dict[str, Any], every: float, most: int) -> List[float]:
+    """Moments to look at: the middle of short shots, evenly spread over longer ones."""
+    out = []
+    for a, b in shots_of(q):
+        if b - a < 0.2:
+            continue
+        k = max(1, min(most, int((b - a) / every)))
+        out += [a + (b - a) * (i + 0.5) / k for i in range(k)]
+    return out
+
+
+def people(q: Dict[str, Any], home: Any, cancel: threading.Event, tick: Tick) -> None:
+    from .analysis import people as P
+    path, _a, _b, off = _in(q)
+    q["looks"] = {round(t + off, 3): v for t, v in P.look(path, [t - off for t in looks(q, 2.0, 3)], cancel, tick, home).items()}
+
+
+def who(q: Dict[str, Any], cancel: threading.Event, tick: Tick) -> None:
+    from .analysis import whois
+    path, _a, _b, off = _in(q)
+    c = whois.look(path, [t - off for t in looks(q, 1.5, 4)], cancel, tick)
+    if c is not None:
+        for f in c.faces:
+            f.t = round(f.t + off, 3)
+    q["cast"] = c
+
+
+def onscreen(q: Dict[str, Any], cancel: threading.Event, tick: Tick) -> None:
+    from .analysis import onscreen as O
+    path, _a, _b, off = _in(q)
+    ts = looks(q, 2.5, 3)
+    res = O.look(path, [t - off for t in ts], cancel, tick) or []
+    q["seen"] = list(zip(ts, res))
+
+
+def moves(q: Dict[str, Any], cancel: threading.Event, tick: Tick) -> None:
+    from .analysis import moves as M
+    path, a, b, off = _in(q)
+    m = M.look(path, a, b, [c - off for c in q["cuts"]], cancel, tick)
+    if m is not None:
+        m.start += off
+    q["moved"] = m
+
+
+def talk_spans(q: Dict[str, Any]) -> List[Tuple[float, float]]:
+    """Where speech is heard in the pick, short pauses closed."""
+    from .analysis import talk
+    if q.get("probs"):
+        probs, zero = q["probs"], q["start"]
+    else:
+        probs, zero = q["item"]["probs"], 0.0
+    i0, i1 = int((q["start"] - zero) / talk.STEP), min(len(probs), int((q["end"] - zero) / talk.STEP) + 1)
+    out: List[List[float]] = []
+    for i in range(max(0, i0), i1):
+        if probs[i] > 0.5:
+            t = zero + i * talk.STEP
+            if out and t - out[-1][1] <= 1.0:
+                out[-1][1] = t + talk.STEP
+            else:
+                out.append([t, t + talk.STEP])
+    return [(max(q["start"], a - 0.3), min(q["end"], b + 0.3)) for a, b in out if b - a >= 0.3]
+
+
+def speech_in(listener: Any, voices: str, zero: float, a: float, b: float) -> List[Tuple[float, float]]:
+    """Where someone talks in a..b, heard in a voices layer whose time 0 is the video's second ``zero``."""
+    from .analysis import talk
+    out: List[List[float]] = []
+    for i, v in enumerate(listener.probs(talk.read_audio(voices, max(0.0, a - zero), b - a))):
+        if v > 0.5:
+            t = a + i * talk.STEP
+            if out and t - out[-1][1] < 0.1:
+                out[-1][1] = t + talk.STEP
+            else:
+                out.append([t, t + talk.STEP])
+    return [(x, min(b, y)) for x, y in out if y - x >= 0.2]
+
+
+def speakers(q: Dict[str, Any], cancel: threading.Event, tick: Tick) -> None:
+    from .analysis import speaker as SP
+    path, _a, _b, off = _in(q)
+    spans = talk_spans(q)
+    need = sum(b - a for a, b in spans) or 1.0
+    q["talkers"], done = [], 0.0
+    st = q.get("stems")
+    sound = (st["files"]["voices"], st["start"]) if st else (q["item"]["path"], 0.0)
+    for a, b in spans:
+        tk = SP.find(path, a - off, b - off, [c - off for c in q["cuts"]], cancel, lambda f, d=done, n=b - a: tick((d + f * n) / need),
+                     sound=sound[0], sound_shift=off - sound[1])
+        if cancel.is_set():
+            raise EditForgeError("Stopped.", "")
+        if tk is not None:
+            tk.start += off
+            q["talkers"].append(tk)
+        done += b - a
+
+
+# ------------------------------------------------------------------------------------------------ the whole movie at a glance
+def skim(x: Dict[str, Any], cancel: threading.Event, tick: Tick) -> Dict[str, List[float]]:
+    """What the whole movie shows and sounds like, one value every HOP seconds: 'action', 'feeling', 'talk', 'view' (big
+    pictures), 'empty', 'text' (credits, title cards) from its key pictures; 'hits' and 'cries' from its named sounds."""
+    from .analysis import hear as H, onscreen as O, scan
+    from .automation import HOP
+    n = max(1, len(x["speech"]))
+    out: Dict[str, List[float]] = {k: [0.0] * n for k in ("action", "feeling", "talk", "view", "empty", "text", "hits", "cries")}
+    dur = x["info"].duration
+    if x["info"].has_audio and H.available():
+        h = H.listen(x["path"], 0.0, dur, cancel, lambda f: tick(0.5 * f))
+        for i in range(n if h else 0):
+            t = (i + 0.5) * HOP
+            out["hits"][i] = min(1.0, h.at("action", t) / 0.3)
+            out["cries"][i] = min(1.0, h.at("feeling", t) / 0.3)
+    if O.available() and x["info"].has_video:
+        pics: List[Any] = []
+        times: List[float] = []
+        found: List[Dict[str, Any]] = []
+
+        def flush() -> None:
+            found.extend(O.judge(pics))
+            pics.clear()
+
+        def on(t: float, pic: Any) -> None:
+            pics.append(pic.copy())
+            times.append(t)
+            if len(pics) >= 16:
+                flush()
+        scan.skim(x["path"], dur, every=max(3.0, dur / 1200.0), cancel=cancel, progress=lambda f: tick(0.5 + 0.5 * f), on=on)
+        flush()
+        names = {"action": "action", "feeling": "feeling", "talk": "talk", "spectacle": "view", "empty": "empty", "text": "text"}
+        for k, (t, res) in enumerate(zip(times, found)):
+            a = (times[k - 1] + t) / 2 if k else 0.0
+            b = (t + times[k + 1]) / 2 if k + 1 < len(times) else dur
+            for i in range(int(a / HOP), min(n, int(b / HOP) + 1)):
+                for g, key in names.items():
+                    out[key][i] = res["groups"][g]
+    if cancel.is_set():
+        raise EditForgeError("Stopped.", "")
+    return out
