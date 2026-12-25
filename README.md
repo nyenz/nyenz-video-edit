@@ -116,9 +116,9 @@ Exact (default): frame-accurate, the picture is re-encoded. `--fast-cuts`: no re
 
 **Automation** (fourth tab) does Clips and Edit for you. Start from **a movie** (it finds the movie's type on Wikipedia, or
 from the sound, and picks the best parts: talking, loud moments, action) or from **your own clips** (each becomes one short).
-It makes the Odd and Even versions, removes every 4th second, puts back what the cuts broke, drops dull seconds, finishes cut
-sentences, fits each short inside the length range you chose and separates the scenes, showing the percent done and the time
-left. Nothing is rendered: open each version, check it, then send it to Final. Only the movie type uses the internet.
+It cuts 2-second sections into an Odd and an Even version, extends a section only to finish a line or a hit, cuts whatever runs on
+for more than 2.5 seconds, joins the version again and takes out every 4th second, checks for too long once more, and fits the
+length you chose (1:30 to 1:40 unless you change it), showing the percent done and the time left. Nothing is rendered: open each version, check it, then send it to Final. Only the movie type uses the internet.
 
 ## Frame: shape, layers, size, position, mask
 Editor > **Frame**. Pick a shape (16:9, 9:16, 1:1, 4:5, 2.35:1 and more). The background layer is the same video, blurred (or black/white).

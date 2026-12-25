@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.50.0 — Automation keeps to your way of cutting, and Back goes where you were
+**Automation, Edit: your method from the first cut to the last**
+* The director is gone. It picked the edit again from the whole clip, so Odd and Even were mixed (about half of each came from the
+  other one) and pieces ran on for up to a minute. Now the steps are: Odd / Even, extend only where needed, **too long**, joined
+  again and every 4th second out, **too long** again, length. No later step may choose sections again.
+* **Nothing runs on for more than 2.5 s, 3 at the very most**, also when the movie itself changes shot in between. Talk gets micro
+  cuts in its pauses, never in a word; the rest gets a real cut, best on a shot change.
+* **The best starting point**: 20 starts of the first section are tried to the very end, and the best is used for both versions.
+* **The 4th second slides a little**, off a word or a hit and onto the weakest moment near it. A line is finished or left out as a
+  whole, a question stays with its answer, and the version that holds most of a line gets it.
+* The default length is 1:30 to 1:40. A clip that is too short gives a shorter short and says how much clip it needs; nothing is
+  borrowed from the other version. "Marks out of 100" are gone: the last step says whether the rules were kept.
+
+**Automation, Final**: the edit is put back together before it is tracked. Pieces of one shot are one scene, however many small cuts
+are in it: the camera is planned once for each and goes on through a micro cut, and its brightness stays the same. Tracking in the
+normal Final does the same. Captions go on over small cuts.
+* **No lost lines in old or noisy films**: when splitting the sound loses more than a fifth of the talk, the movie's own sound is used,
+  and the step says so. (A 1968 film: words heard wrongly in the finished short went from 46 to 29 %; the untouched film gives 25 %.)
+
+**Everywhere**
+* **Back returns to the page you came from, as you left it**: the same tab, scroll, moment and zoom, also from Odd to Even and back.
+* **Back to Edit** on every Final. The Final stays; when its cuts differ you choose which ones to use. Sending it to Final again can
+  put the new cuts in the same Final, with its sound, picture and song settings.
+* **Play a scene** before you choose Must keep, Keep or Skip.
+* Right-click, **Cut in a pattern**: keep half a second, cut 3 frames, again and again. Your own numbers stay until you change them.
+* Right-click, **Remove micro pauses**: the tiny silences between words, every um and uh, and doubled words.
+
 ## 1.49.0 — A faster engine for the AI, with the same results or better
 Every step was measured on real films before and after, and the results compared (numbers in BENCHMARKS.md).
 * **Separating the voices is 2.2 times faster**, who is talking 1.7 times, who is who 2.4 times, finding faces 1.8 times. The

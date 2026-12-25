@@ -469,6 +469,8 @@ def hear_range(state: Any, file_id: str, a: float, b: float) -> Any:
     lines = words_mod.from_words(ws) if ws else []
     if not lines:
         lines, _how = words_mod.get_lines(path, a, b, movie=movie, parts=parts, cache_dir=state.auto.folder / "cache", fingerprint=state.fingerprint)
+    if hit and R.lost_talk(path, hit["files"]["voices"], float(hit["start"]), [(a, b)]) >= 0.1:
+        hit = None                                       # the split lost words: a lost word would look like a pause
     pcm = talk.read_audio(hit["files"]["voices"], a - float(hit["start"]), b - a) if hit else talk.read_audio(path, a, b - a)
     probs = talk.Listener().probs(pcm)
     r = story.Reading(span=(a, b), lines=lines, score=lambda x, y: 0.5)

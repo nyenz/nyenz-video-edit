@@ -78,9 +78,26 @@ def sound_of(q: Dict[str, Any]) -> Tuple[Any, int, bool]:
     if not x["info"].has_audio:
         return None, talk.SR, False
     st = q.get("stems")
-    if st:
+    if st and lost_talk(x["path"], st["files"]["voices"], st["start"], [(q["start"], q["end"])]) < 0.1:    # (else a lost word would look like a pause)
         return talk.read_audio(st["files"]["voices"], q["start"] - st["start"], n), talk.SR, True
     return talk.read_audio(x["path"], q["start"], n), talk.SR, False
+
+
+def lost_talk(whole: str, voices: str, zero: float, ranges: Sequence[Tuple[float, float]]) -> float:
+    """The share of the talk (surely heard in the whole sound) that is missing from the split-off voices, 0..1."""
+    from .analysis import talk
+    lis = talk.Listener()
+    said = gone = 0
+    for a, b in ranges:
+        x, y = talk.read_audio(whole, a, b - a), talk.read_audio(voices, a - zero, b - a)
+        if not len(x) or not len(y):
+            continue
+        p, q = lis.probs(x), lis.probs(y)
+        for i, v in enumerate(p):
+            if v > 0.8:
+                said += 1
+                gone += max(q[max(0, i - 3):i + 4] or [0.0]) < 0.5
+    return gone / said if said * talk.STEP >= 3.0 else 0.0
 
 
 def whisper_for(q: Dict[str, Any], cancel: threading.Event) -> Optional[Callable[[str, float, float], List[Any]]]:

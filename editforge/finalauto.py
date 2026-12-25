@@ -369,6 +369,7 @@ def inspect(path: str, seconds: float) -> List[str]:
     return out
 
 
+LOST_MOST = 0.2             # the split is not used when more than this share of the talk is missing from the voices
 STEPS = (("load", "Load the approved version", 0.01), ("copy", "Read its pictures", 0.03), ("picture", "Picture check", 0.03), ("join", "Join the scenes again", 0.001),
          ("subjects", "Find who to follow", 0.08), ("talkers", "Who is talking", 0.08), ("track", "The camera: still, pan, follow", 0.01),
          ("framing", "Make sense: framing", 0.01), ("cuts", "Make sense: across cuts", 0.01), ("layout", "Layout", 0.01), ("look", "Look", 0.01),
@@ -774,8 +775,16 @@ class FinalMaker:
                 raise
             except Exception as exc:  # noqa: BLE001
                 sound_note = "The sound could not be split (" + str(exc)[:80] + "): the original sound is used. "
-        self._step(rid, vid, "sound", state="done", progress=1.0,
-                   note=sound_note + (f"Split into voices, music, effects: voices {int(D['voices'] * 100)} %, effects {int(D['effects'] * 100)} %, "
+        lost_note = ""
+        if split_id:                                       # an old or noisy sound: the splitter takes part of the talk for noise
+            hit = st.splitter.store.resolve(split_id)
+            lost = R.lost_talk(src, hit["files"]["voices"], float(hit["start"]), [(p["start"], p["end"]) for p in pieces])
+            if lost > LOST_MOST:
+                split_id = ""
+                lost_note = (f"Splitting this sound loses {round(100 * lost)} % of the talk (old or noisy sound), so the movie's own sound is used: "
+                             "every word stays, and its music cannot be lowered. ")
+        self._step(rid, vid, "sound", state="done", progress=1.0, warn=bool(lost_note),
+                   note=sound_note + lost_note + (f"Split into voices, music, effects: voices {int(D['voices'] * 100)} %, effects {int(D['effects'] * 100)} %, "
                                       f"the movie's music {int(D['movie_music'] * 100)} %; voices cleaned ({D['noise']} noise removal)." if split_id else
                                       ("No sound." if not info.has_audio else "")))
         self._check(cancel)
@@ -924,7 +933,9 @@ class FinalMaker:
             notes.append("the picture is enlarged a lot (it may look soft)")
         if cap_id == "off" and D["captions"]:
             notes.append("no captions (no words were found)")
-        if D["split"] and info.has_audio and not split_id:
+        if lost_note:
+            notes.append("the movie's own sound is used (splitting it lost words), so its music is not lowered")
+        elif D["split"] and info.has_audio and not split_id:
             notes.append("the sound was not split (the movie's music is not lowered)")
         if rec.get("song") and not layers:
             notes.append("the song could not be placed")
