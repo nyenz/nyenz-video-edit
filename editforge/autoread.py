@@ -71,6 +71,18 @@ def split_voices(state: Any, q: Dict[str, Any], cancel: threading.Event, tick: T
     tick(1.0)
 
 
+def sound_of(q: Dict[str, Any]) -> Tuple[Any, int, bool]:
+    """The pick's sound for finding the pauses between words: (samples from q["start"], rate, are they the voices alone)."""
+    from .analysis import talk
+    x, n = q["item"], q["end"] - q["start"]
+    if not x["info"].has_audio:
+        return None, talk.SR, False
+    st = q.get("stems")
+    if st:
+        return talk.read_audio(st["files"]["voices"], q["start"] - st["start"], n), talk.SR, True
+    return talk.read_audio(x["path"], q["start"], n), talk.SR, False
+
+
 def whisper_for(q: Dict[str, Any], cancel: threading.Event) -> Optional[Callable[[str, float, float], List[Any]]]:
     """Speech to text for a pick. When the sound was split, both the whole sound and the voices alone are read, and stretch by
     stretch the surer reading is kept (word mistakes on a real film: 0.29 and 0.30 alone, 0.22 together; on an old noisy film

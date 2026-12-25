@@ -30,15 +30,13 @@ from .core.errors import EditForgeError
 
 RUN_ID = r"[0-9a-f]{12}"
 HOP = 0.5                       # seconds in one judged step
-RANGES = ((60, 80), (80, 100), (90, 110), (100, 120), (120, 140))   # length of a short: anywhere inside the range (1:00 to 2:20)
+RANGES = ((60, 80), (80, 100), (90, 100), (100, 120), (120, 140))   # length of a short: anywhere inside the range (1:00 to 2:20)
 PAD = 10.0                      # seconds looked at around a best part (its start and end move onto the nearest scene cut)
 EXTRA_PARTS = 1                 # best parts looked at closely beyond the number of shorts wanted (the weakest is dropped)
 MAX_SHORTS = 12
 KEEP_SHARE = 0.5 * 0.75         # a version keeps half the clip (odd / even), then 3 of every 4 seconds
-EXTRA = 1.2                     # take a little more than needed, so the dull parts can go
+EXTRA = 1.45                    # take more than needed: dead air, half lines and what runs on for too long go too
 END_SKIP = 0.04                 # the last 4 % of a movie (end credits) is not used
-FINISH_END, FINISH_START = 2.5, 1.0     # the most a sentence may add at a cut
-DULL = 0.15                     # a score this low (nobody talks, it is quiet and still) is always dull
 
 
 # ------------------------------------------------------------------------------------------------ judging the movie
@@ -70,6 +68,11 @@ class Judged:
 
     def talk(self, a: float, b: float) -> float:
         return self.mean(self.speech, a, b)
+
+
+def mmss(t: float) -> str:
+    t = int(round(t))
+    return f"{t // 60}:{t % 60:02d}"
 
 
 def _pct(vals: Sequence[float], q: float) -> float:
@@ -207,92 +210,6 @@ def choose_clips(j: Judged, duration: float, count: int, length: float, cuts: Se
     return sorted(picked)
 
 
-# ------------------------------------------------------------------------------------------------ making it make sense
-def _key(p: Dict[str, Any]) -> Tuple[float, float]:
-    return p["start"], p["end"]
-
-
-def _overlaps_kept(pieces: Sequence[Dict[str, Any]], q: Dict[str, Any]) -> bool:
-    return any(not p.get("off") and p is not q and p["start"] < q["end"] - 1e-6 and p["end"] > q["start"] + 1e-6 for p in pieces)
-
-
-def make_sense(pieces: List[Dict[str, Any]], j: Judged, duration: float, target: float,
-               lmin: Optional[float] = None) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
-    """After 'remove every 4th second': put back removed seconds where someone talks or something big happens, drop
-    kept seconds that are dull, finish sentences at the cuts, then fit the version into ``lmin``..``target`` seconds
-    (a range: anywhere inside it is fine, so nothing good is cut and nothing dull is kept only to reach a number)."""
-    top = target if lmin is not None else target * 1.03
-    low = lmin if lmin is not None else target * 0.95
-    from .analysis import talk
-    ps = [dict(p) for p in pieces]
-    notes = {"back": 0, "dropped": 0, "finished": 0, "fit_out": 0, "fit_in": 0}
-    if not ps:
-        return ps, notes
-    scores = [j.at(p["start"], p["end"]) for p in ps]
-    hi, lo = _pct(scores, 0.7), max(_pct(scores, 0.25), DULL)
-
-    def dull(q: Dict[str, Any]) -> bool:
-        return j.talk(q["start"], q["end"]) < 0.2 and j.at(q["start"], q["end"]) <= lo
-    for p, sc in zip(ps, scores):                          # 1. put back what the cuts broke
-        if p.get("off") and (j.talk(p["start"], p["end"]) >= 0.5 or sc >= hi) and not _overlaps_kept(ps, p):
-            p["off"] = False
-            notes["back"] += 1
-    for p, sc in zip(ps, scores):                          # 2. drop what is dull (nobody talks, little happens)
-        if not p.get("off") and dull(p):
-            p["off"] = True
-            notes["dropped"] += 1
-    if j.probs:                                            # 3. finish the sentences at the cuts
-        kept = [i for i, p in enumerate(ps) if not p.get("off")]
-        for n, i in enumerate(kept):
-            p = ps[i]
-            nxt = ps[kept[n + 1]] if n + 1 < len(kept) else None
-            prv = ps[kept[n - 1]] if n > 0 else None
-            lo_lim, hi_lim = project_mod.extend_limits(ps, i, duration)
-            if nxt is None or abs(nxt["start"] - p["end"]) > 1e-3:
-                stop, why = talk.find_stop(j.probs, 0.0, p["end"], min(hi_lim, p["end"] + FINISH_END))
-                if why == "long":
-                    stop = talk.best_breath(j.probs, 0.0, p["end"] + 0.2, min(hi_lim, p["end"] + FINISH_END), True)
-                if stop is not None:
-                    new = round(min(hi_lim, max(p["end"], stop + talk.PAD_END)), 4)
-                    if new > p["end"] + 0.05:
-                        p["end"] = new
-                        notes["finished"] += 1
-            if prv is None or abs(prv["end"] - p["start"]) > 1e-3:
-                begin, why = talk.find_begin(j.probs, 0.0, p["start"], max(lo_lim, p["start"] - FINISH_START))
-                if why == "long":
-                    begin = talk.best_breath(j.probs, 0.0, max(lo_lim, p["start"] - FINISH_START), p["start"] - 0.2, False)
-                if begin is not None:
-                    new = round(max(lo_lim, min(p["start"], begin - talk.PAD_START)), 4)
-                    if new < p["start"] - 0.05:
-                        p["start"] = new
-                        notes["finished"] += 1
-    length = project_mod.step_length(ps)
-    if length > top:                                       # 4. too long: the dullest seconds go, talking last
-        order = sorted((i for i, p in enumerate(ps) if not p.get("off")),
-                       key=lambda i: (j.talk(ps[i]["start"], ps[i]["end"]) >= 0.5, j.at(ps[i]["start"], ps[i]["end"])))
-        for i in order:
-            if length <= target:
-                break
-            if sum(1 for p in ps if not p.get("off")) <= 1:
-                break
-            ps[i]["off"] = True
-            length -= project_mod.out_len(ps[i])
-            notes["fit_out"] += 1
-    elif length < low:                                     # 5. too short: the best removed seconds come back
-        order = sorted((i for i, p in enumerate(ps) if p.get("off")), key=lambda i: -j.at(ps[i]["start"], ps[i]["end"]))
-        for i in order:
-            if length >= (target if lmin is None else low):
-                break
-            if _overlaps_kept(ps, ps[i]):
-                continue
-            if dull(ps[i]):
-                continue                                   # never dull parts: a shorter short is better
-            ps[i]["off"] = False
-            length += project_mod.out_len(ps[i])
-            notes["fit_in"] += 1
-    return ps, notes
-
-
 # ------------------------------------------------------------------------------------------------ scenes in parts only
 def read_part(path: str, start: float, length: float, cancel: threading.Event, progress: Callable[[float], None]) -> Any:
     """The scene finder's picture fingerprints (12 a second) of one part of a video only: a movie is never read whole.
@@ -376,9 +293,6 @@ def best_window(j: Judged, a: float, b: float, length: float, cuts: Sequence[flo
     if e1 - s1 < length * 0.7:
         s1, e1 = s0, e0
     return round(max(a, s1), 3), round(min(b, e1), 3), best[0]
-
-
-BEST = (90.0, 110.0)            # the best length for a short: 1:30 to 1:50
 
 
 def blend(j: Judged, glance: Dict[str, List[float]]) -> None:
@@ -595,7 +509,7 @@ def clean_settings(raw: Any) -> Dict[str, Any]:
             length = float(raw.get("length") or 0)
         except (TypeError, ValueError):
             length = 0.0
-        lmin, lmax = (round(length * 0.9), length) if length else (90.0, 110.0)
+        lmin, lmax = (round(length * 0.9), length) if length else (90.0, 100.0)
     lmax = max(15.0, min(600.0, lmax))
     lmin = max(10.0, min(lmax, lmin or lmax * 0.9))
     return {"shorts": max(1, min(MAX_SHORTS, shorts)), "lmin": round(lmin), "lmax": round(lmax),
@@ -606,10 +520,9 @@ def clean_settings(raw: Any) -> Dict[str, Any]:
 _COMMON = (("voices", "Separate the voices", 0.9), ("words", "Read what is said", 0.08), ("meaning", "Weigh what is said", 0.01),
            ("people", "Find the people", 0.055), ("who", "Who is who, and their faces", 0.05), ("hear", "Hear what happens", 0.006),
            ("speakers", "Who is talking", 0.18), ("moves", "See what moves", 0.025), ("onscreen", "See what is on screen", 0.035),
-           ("understand", "Understand the scenes", 0.003), ("review", "Your choices", 0.002), ("edit", "Odd / Even", 0.002),
-           ("sense1", "Make sense 1: mend the split", 0.002), ("thin", "Every 4th second", 0.002), ("air", "Cut the dead air", 0.002),
-           ("sense2", "Make sense 2: flow and story", 0.002), ("direct", "The director: weigh the whole edit", 0.003),
-           ("second", "Second opinion", 0.002), ("timing", "Time every cut", 0.002), ("check", "Viewer check", 0.002))
+           ("understand", "Understand the scenes", 0.003), ("review", "Your choices", 0.002), ("edit", "Odd / Even, from the best starting point", 0.015),
+           ("extend", "Extend only where needed", 0.0005), ("long1", "Too long, check 1", 0.0005), ("thin", "Joined again: every 4th second out", 0.0005),
+           ("long2", "Too long, check 2", 0.0005), ("length", "Fit the length", 0.0005), ("check", "Check the rules", 0.002))
 STEPS = {
     "movie": (("listen", "Listen to the movie", 0.06), ("type", "Recognise the movie", 0.01), ("skim", "See the whole movie at a glance", 0.11),
               ("scenes", "Find the scenes in the best parts", 0.28)) + _COMMON,
@@ -1137,7 +1050,7 @@ class Runs:
         self._step(rid, "scenes", state="done", progress=1.0, note=note + (on_chip("transnetv2.onnx") if net is not None else ""))
 
         # 4. the sound taken apart, then the words: the movie's subtitles, a subtitle file, or speech to text
-        from .analysis import story, director, words as words_mod, speech as speech_mod
+        from .analysis import method, story, words as words_mod, speech as speech_mod
         from .analysis import talk as talk_mod
         if cfg["split"]:
             self._each(rid, "voices", picks, cancel, lambda q, t: R.split_voices(st, q, cancel, t),
@@ -1304,157 +1217,77 @@ class Runs:
                    note=f"{counts['must']} must keep, {counts['keep']} keep, {counts['skip']} skip ({how}). {plan_note}"
                         + (" Your must-keep scenes are longer than the short: their strongest parts are kept." if too_much else ""))
 
-        # 8. the pattern, with 'make it make sense' after each cutting step
+        # 8. your way of cutting, kept to from the first cut to the last (analysis/method.py)
         self._step(rid, "edit", state="running")
+        tick = self._ticker(rid, "edit")
         work = []
         for k, q in enumerate(picks, 1):
             if cancel.is_set():
                 raise EditForgeError("Stopped.", "")
             x, a, b = q["item"], q["start"], q["end"]
-            dur = x["info"].duration
+            clip = method.Clip(q["reading"], q["banned"], q["protect"], *R.sound_of(q), air=q["reading"].air)
+            made, info_ = method.make(clip, lmin, lmax, cfg["versions"] == "both", cancel.is_set, lambda f, k=k: tick((k - 1 + f) / len(picks)))
+            if cancel.is_set() or not made:
+                raise EditForgeError("Stopped.", "")
             base = (f"{d['name']} - Short {k}" if cfg["mode"] == "movie" else x["name"])[:68]
-            clip = st.save_project(uuid.uuid4().hex[:12], {"name": base, "source": x["file"], "pieces": [{"start": a, "end": b}],
+            proj = st.save_project(uuid.uuid4().hex[:12], {"name": base, "source": x["file"], "pieces": [{"start": a, "end": b}],
                                                            "settings": {}, "stage": "edit"})
-            self._mark(clip["id"], rid)
-            q["entry"] = {"clip": clip["id"], "name": base, "start": a, "end": b, "score": round(q["score"], 3), "versions": [],
+            self._mark(proj["id"], rid)
+            q["entry"] = {"clip": proj["id"], "name": base, "start": a, "end": b, "score": round(q["score"], 3), "versions": [],
                           "notes": {}, "file": x["file"]}
-            odd, even = project_mod.odd_even(project_mod.clean_project(clip, dur)["pieces"])
-            for label, plist in [("Odd", odd)] + ([("Even", even)] if cfg["versions"] == "both" else []):
-                work.append({"q": q, "base": base, "label": label, "plist": plist, "dur": dur})
-        self._step(rid, "edit", state="done", progress=1.0, note=f"{len(work)} version{'s' if len(work) != 1 else ''} made.")
+            q["shift"] = info_["shift"]
+            for label in made:
+                work.append({"q": q, "base": base, "label": label.capitalize(), "made": made[label], "clip": clip})
+        n_ = lambda key: sum(int(w["made"].notes.get(key) or 0) for w in work)
+        shift_note = ", ".join(f"{q['shift']:.1f} s" for q in picks)
+        self._step(rid, "edit", state="done", progress=1.0,
+                   note=f"2-second sections, {len(work)} version{'s' if len(work) != 1 else ''}. {method.SHIFTS} starting points tried to the very end; the best: "
+                        f"first section {shift_note} long (0.0: a full one)." + (f" {round(air_s, 1)} s of dead air left out." if air_s > 0.05 else ""))
+        self._step(rid, "extend", state="done", progress=1.0,
+                   note=f"{n_('finished')} lines finished, {n_('left_out')} left out as a whole (never half a line), {n_('hits')} hits seen landing.")
+        self._step(rid, "long1", state="done", progress=1.0,
+                   note=f"{n_('long1')} stretches ran on for too long: {n_('micro1')} micro cuts in pauses, {n_('cuts1')} real cuts." if n_("long1") else "Nothing ran on for too long.")
+        taken = sum(w["made"].notes["fourth"]["taken"] for w in work)
+        of = sum(w["made"].notes["fourth"]["of"] for w in work)
+        self._step(rid, "thin", state="done", progress=1.0,
+                   note=f"{round(taken, 1)} of {round(of)} s taken out ({round(100 * taken / max(1.0, of))} %); the cut slid off a word or a hit {sum(w['made'].notes['fourth']['slid'] for w in work)} times.")
+        self._step(rid, "long2", state="done", progress=1.0,
+                   note=f"{n_('long2')} more stretches cut." if n_("long2") else f"Nothing over {method.HARD:.0f} s: the longest piece is {max(w['made'].notes['longest'] for w in work):.1f} s.")
+        gone_ = n_("fit") + n_("start") + n_("end")
+        self._step(rid, "length", state="done", progress=1.0,
+                   note=(f"{gone_} of the weakest pieces left out. " if gone_ else "") + ", ".join(f"{w['label']} {mmss(w['made'].notes['length'])}" for w in work[:6]) + ".")
 
-        self._step(rid, "sense1", state="running")
-        tick = self._ticker(rid, "sense1")
-        s1 = {"finished": 0, "beats": 0, "exchanges": 0}
-        for n, w in enumerate(work, 1):
-            q = w["q"]
-            kept0 = [(p["start"], p["end"]) for p in w["plist"] if not p.get("off")]
-            w["s1"], notes1 = story.sense_one(q["reading"], kept0, q["protect"], q["banned"] + q["reading"].air)
-            for key in s1:
-                s1[key] += notes1.get(key, 0)
-            tick(n / len(work))
-        self._step(rid, "sense1", state="done", progress=1.0,
-                   note=f"Mended what the 2 s split broke: {s1['finished']} sentences, {s1['exchanges']} questions and answers, {s1['beats']} hits.")
-
-        self._step(rid, "thin", state="running")
-        for w in work:
-            pieces1 = project_mod.clean_project({"name": "x", "source": "x", "pieces": [{"start": a, "end": b} for a, b in w["s1"]]},
-                                                w["dur"])["pieces"]
-            w["thinned"] = project_mod.thin_pieces(pieces1)
-        self._step(rid, "thin", state="done", progress=1.0, note="Every 4th second taken out.")
-
-        self._step(rid, "air", state="running")
-        cut_air = []
-        for w in work:
-            r_ = w["q"]["reading"]
-            kept = [(p["start"], p["end"]) for p in w["plist"] if not p.get("off")]
-            air = story.sub(r_.air, w["q"]["protect"])
-            cut_air.append(story.total(story.inter(kept, air)))
-        self._step(rid, "air", state="done", progress=1.0,
-                   note=(f"{round(sum(cut_air), 1)} s where nothing happens taken out (shot starts and ends: nobody talks, nothing "
-                         f"is heard happening, nothing moves, nobody reacts)." if sum(cut_air) > 0.05 else "No dead air found: something happens in every shot."))
-
-        self._step(rid, "sense2", state="running")
-        tick = self._ticker(rid, "sense2")
-        sums = {"finished": 0, "beats": 0, "exchanges": 0, "dead": 0, "openings": 0, "flashes": 0, "hook": 0, "ending": 0}
-        for n, w in enumerate(work, 1):
-            if cancel.is_set():
-                raise EditForgeError("Stopped.", "")
-            q = w["q"]
-            w["pattern"] = [(p["start"], p["end"]) for p in w["thinned"] if not p.get("off")]
-            w["removed"] = [(p["start"], p["end"]) for p in w["thinned"] if p.get("off")]
-            w["out"] = q["banned"] + story.sub(q["reading"].air, q["protect"])
-            w["kept"], w["notes"] = story.plan(q["reading"], w["pattern"], w["removed"], lmin, lmax, q["protect"], w["out"])
-            for key in sums:
-                sums[key] += int(w["notes"].get(key) or 0)
-            tick(n / len(work))
-        self._step(rid, "sense2", state="done", progress=1.0,
-                   note=f"{sums['finished']} sentences and {sums['exchanges']} answers finished, {sums['beats']} hits given their run-up, "
-                        f"{sums['dead']} dead shots and {sums['flashes']} flashes out, {sums['openings']} scene openings back; "
-                        f"story: {sums['hook']} weak start and {sums['ending']} weak end piece(s) cut.")
-
-        # 9. the director: of every way to pick the pieces that fits the length, the one with the highest score
-        self._step(rid, "direct", state="running")
-        tick = self._ticker(rid, "direct")
-        choices_n = 0
-        for n, w in enumerate(work, 1):
-            if cancel.is_set():
-                raise EditForgeError("Stopped.", "")
-            q = w["q"]
-            first = next((o for o in work[:n - 1] if o["q"] is q), None)          # this clip's other version: this one must differ
-            w["directed"], info = director.direct(q["reading"], w["pattern"], w["removed"], lmin, lmax, BEST, q["protect"], w["out"],
-                                                  first["kept"] if first else ())
-            w["marks"] = (director.judge(q["reading"], w["kept"], lmin, lmax, BEST), director.judge(q["reading"], w["directed"], lmin, lmax, BEST))
-            a_, b_ = w["marks"]
-            same = story.total(story.inter(w["kept"], first["kept"])) / max(1.0, story.total(w["kept"])) if first else 0.0
-            w["by"] = "director" if w["directed"] and (b_["mark"] >= a_["mark"] or same > 0.6) else "steps"
-            if w["by"] == "director":
-                w["kept"] = w["directed"]
-                w["notes"].update(story.check(q["reading"], w["kept"], lmin, lmax), by="director")
-            w["mark"] = b_ if w["by"] == "director" else a_
-            choices_n += info["atoms"]
-            tick(n / len(work))
-        self._step(rid, "direct", state="done", progress=1.0,
-                   note=f"{choices_n} pieces weighed together: what is said, who is seen, what happens, the start, the end, the pace and the length.")
-
-        # 10. a second opinion: both edits got an honest mark; the better one stays (and Even must not be Odd again)
-        self._step(rid, "second", state="running")
-        wins = sum(1 for w in work if w["by"] == "director")
-        pairs = [(w, next(o for o in work if o["q"] is w["q"])) for w in work]
-        alike = [story.total(story.inter(w["kept"], o["kept"])) / max(1.0, story.total(w["kept"])) for w, o in pairs if o is not w]
-        self._step(rid, "second", state="done", progress=1.0,
-                   note="; ".join(f"{w['label']}: step by step {w['marks'][0]['mark']}, whole edit {w['marks'][1]['mark']}" for w in work[:6])
-                        + f" (marks out of 100). {wins} of {len(work)} came from the director."
-                        + (f" Odd and Even share {round(100 * sum(alike) / len(alike))} % of their seconds." if alike else ""))
-
-        # 11. where exactly each cut falls
-        self._step(rid, "timing", state="running")
-        timed = {"breath": 0, "quiet": 0}
-        for w in work:
-            fine = w["q"]["item"].get("fine") or []
-            k2, n2 = director.time_cuts(w["q"]["reading"], w["kept"], fine, lmax, w["out"])
-            if director.judge(w["q"]["reading"], k2, lmin, lmax, BEST)["mark"] >= w["mark"]["mark"] - 1:      # never at the edit's cost
-                w["kept"] = k2
-                for key in timed:
-                    timed[key] += n2[key]
-            w["mark"] = director.judge(w["q"]["reading"], w["kept"], lmin, lmax, BEST)
-        self._step(rid, "timing", state="done", progress=1.0,
-                   note=f"{timed['breath']} faces held a moment after their line, {timed['quiet']} cuts moved to a quiet moment (no chopped sounds).")
-
-        # 12. the viewer check, and save
+        # 9. were the rules kept, what would a viewer notice; and save
         self._step(rid, "check", state="running")
         tick = self._ticker(rid, "check")
-        found: Dict[str, int] = {}
         for n, w in enumerate(work, 1):
-            q = w["q"]
-            nt = w["notes"]
-            pieces = story.to_pieces(w["kept"], w["removed"], q["reading"].cuts)
+            q, v_ = w["q"], w["made"]
+            pieces = story.to_pieces(v_.kept, v_.gone, q["reading"].cuts)
+            own = [{"start": round(a_, 4), "end": round(b_, 4)} for a_, b_ in v_.own]
             if len(pieces) > project_mod.MAX_PIECES or not any(not p["off"] for p in pieces):
-                pieces = w["thinned"]                    # never an empty or too large project
+                raise EditForgeError(f"Nothing worth keeping was found in {w['base']}.", "Use a longer clip, or keep more scenes when the app asks.")
             v = st.save_project(uuid.uuid4().hex[:12], {
                 "name": f"{w['base']} - {w['label']}", "source": q["item"]["file"], "pieces": pieces, "settings": {}, "stage": "edit",
-                "parent": q["entry"]["clip"], "version": w["label"].lower(), "steps": [{"pieces": [dict(p) for p in w["plist"]], "rule": None}],
+                "parent": q["entry"]["clip"], "version": w["label"].lower(), "steps": [{"pieces": own, "rule": None}],
                 "rule": {"interval": 0, "group": 1, "picks": [], "action": "", "hand": True, "scenes": True, "thin": True}})
             self._mark(v["id"], rid)
             q["entry"]["versions"].append(v["id"])
             length = round(project_mod.step_length(project_mod.clean_project(v, q["item"]["info"].duration)["pieces"]), 2)
-            issues = story.viewer(q["reading"], w["kept"], lmin, lmax, BEST)
-            for it in issues:
-                key = re.sub(r"^\d+\s*|\(\d+ s\)|\d+ s: ", "", it).strip()
-                found[key] = found.get(key, 0) + 1
-            q["entry"]["notes"][w["label"].lower()] = dict(nt, length=length, scenes=len([p for p in pieces if not p["off"]]), issues=issues,
-                                                           mark=w["mark"]["mark"], parts=w["mark"]["parts"])
+            issues = method.issues(w["clip"], v_, lmin, lmax)
+            q["entry"]["notes"][w["label"].lower()] = dict(v_.notes, length=length, scenes=len([p for p in pieces if not p["off"]]), issues=issues)
+            w["issues"] = issues
             if w is work[-1] or work[n]["q"] is not q:
-                got_ = {k_: v_["mark"] for k_, v_ in q["entry"]["notes"].items()}
-                q["entry"]["best"] = max(got_, key=lambda k_: got_[k_]) if len(got_) > 1 else ""
+                mine = {o["label"].lower(): o["made"].score for o in work if o["q"] is q}
+                q["entry"]["best"] = max(mine, key=lambda k_: mine[k_]) if len(mine) > 1 else ""
                 with self._file_lock:
                     dd = self.load(rid)
                     dd["shorts"].append(q["entry"])
                     self._write(dd)
             tick(n / len(work))
+        said_ = [f"{w['label']}: " + "; ".join(w["issues"]) for w in work if w["issues"]]
         self._step(rid, "check", state="done", progress=1.0,
-                   note=("All good: no line cut, no flash, a strong start and end, the best length." if not found else
-                         "Check: " + "; ".join(f"{k} ({v})" for k, v in found.items()) + "."))
+                   note=f"Longest piece {max(w['made'].notes['longest'] for w in work):.1f} s; {round(100 * min(w['made'].notes['own'] for w in work))} % or more of every version from its own sections; "
+                        f"{n_('broken')} lines broken." + (" Look at: " + ". ".join(said_[:4]) + "." if said_ else " All good."))
 
     def _length_plan(self, picks: List[Dict[str, Any]], lmin: float, lmax: float) -> str:
         """Before cutting: how much is worth keeping, and what the pattern will leave."""
@@ -1464,13 +1297,13 @@ class Runs:
             worth += sum(pl.span[1] - pl.span[0] for pl in r_.places if pl.suggest != "skip")
         n = max(1, len(picks))
         each = worth / n
-        left = each * 0.5 * 0.75
-        m = lambda t: f"{int(t // 60)}:{int(t % 60):02d}"
+        left = each * KEEP_SHARE
         if left > lmax:
-            return f"About {m(each)} worth keeping per short; after Odd / Even and every 4th second about {m(left)}: the least important parts go."
+            return f"About {mmss(each)} worth keeping per short; after Odd / Even and every 4th second about {mmss(left)}: the weakest parts go."
         if left < lmin:
-            return f"About {m(each)} worth keeping per short; after Odd / Even and every 4th second only about {m(left)}: the best removed seconds come back."
-        return f"About {m(each)} worth keeping per short; about {m(left)} after the cuts: inside the range."
+            return (f"About {mmss(each)} worth keeping per short; after Odd / Even and every 4th second only about {mmss(left)}: the short will be shorter "
+                    f"than {mmss(lmin)} (that needs about {mmss(lmin / KEEP_SHARE)} of good clip).")
+        return f"About {mmss(each)} worth keeping per short; about {mmss(left)} after the cuts: inside the range."
 
     def _fp_index(self, path: str, cancel: Optional[threading.Event] = None) -> Any:
         from .analysis import fingerprint
