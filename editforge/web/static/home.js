@@ -822,6 +822,7 @@ async function playScene(button, x) {
   } catch (e) { box.replaceChildren(el("p", { class: "auto-err", text: errText(e) })); }
 }
 /** The scenes the app wants your word on: each with a picture, why, and Must keep / Keep / Skip. */
+const TOUCHED = {};                                        // run id -> the scenes you chose for yourself (the rest is the app's idea)
 const REVIEW = {};                                         // run id -> your picks so far (kept while the page redraws)
 function autoReview(r) {
   const rows = r.review.rows || [];
@@ -840,7 +841,7 @@ function autoReview(r) {
           el("b", { class: "num", text: (many ? "Short " + x.short + " · " : "") + mss(x.start) + "–" + mss(x.end) + (x.sure ? "" : " · not sure") }),
           el("small", { text: x.why }),
           x.lines && x.lines.length ? el("small", { class: "q", text: "“" + x.lines.join(" ") + "”" }) : null),
-        segmented([["must", "Must keep"], ["keep", "Keep"], ["skip", "Skip"]], picks[x.id], (v) => { picks[x.id] = v; })));
+        segmented([["must", "Must keep"], ["keep", "Keep"], ["skip", "Skip"]], picks[x.id], (v) => { picks[x.id] = v; (TOUCHED[r.id] || (TOUCHED[r.id] = {}))[x.id] = v; })));
     }
   };
   paint();
@@ -850,7 +851,7 @@ function autoReview(r) {
   } });
   const send = async (decide) => {
     H.reviewing = false;
-    try { await api("/api/auto/" + r.id + "/choose", { method: "POST", json: decide ? { decide: true } : { choices: picks } }); delete REVIEW[r.id]; toast(decide ? "The app decides. Going on." : "Thanks: going on with your choices."); await loadAll(); }
+    try { await api("/api/auto/" + r.id + "/choose", { method: "POST", json: decide ? { decide: true } : { choices: TOUCHED[r.id] || {} } }); delete REVIEW[r.id]; toast(decide ? "The app decides. Going on." : "Thanks: going on with your choices."); await loadAll(); }
     catch (e) { toast(errText(e), true); }
   };
   H.reviewing = true;

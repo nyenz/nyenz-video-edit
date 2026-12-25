@@ -365,6 +365,12 @@ def understand(q: Dict[str, Any], names: Sequence[str] = ()) -> Any:
                            talkers=q.get("talkers") or (), seen=q.get("seen") or (), cast=q.get("cast"), line_worth=q.get("worth"))
 
 
+def almost_nothing_left(banned: Sequence[Tuple[float, float]], span: Tuple[float, float]) -> bool:
+    """Is less than a quarter of the clip left?"""
+    from .analysis import story
+    return story.total(story.sub([span], banned)) < 0.25 * (span[1] - span[0])
+
+
 def covered_by(outer: Tuple[float, float], inner: Tuple[float, float]) -> bool:
     return inner[0] >= outer[0] - 0.3 and inner[1] <= outer[1] + 0.3
 
@@ -1246,6 +1252,7 @@ class Runs:
         ask = cfg.get("ask", "unsure")
         unsure = [r_ for r_ in rows if not r_["sure"]]
         choices: Dict[str, str] = {r_["id"]: r_["suggest"] for r_ in rows}
+        yours: set = set()                                # what you chose yourself (the rest is the app's idea)
         plan_note = self._length_plan(picks, lmin, lmax)
         if rows and (ask == "always" or (ask == "unsure" and unsure)):
             ev = threading.Event()
@@ -1260,6 +1267,7 @@ class Runs:
             for key, v in (got.items() if isinstance(got, dict) else []):
                 if key in choices and v in ("must", "keep", "skip"):
                     choices[key] = v
+                    yours.add(key)
             self._update(rid, state="running", review=dict(self.load(rid).get("review") or {}, choices=choices))
             how = "your choices"
         else:
@@ -1283,6 +1291,8 @@ class Runs:
                         q["protect"].append(pl.span)
                     else:                                # the app thinks so: the strongest of what is said and hit in it
                         q["wish"] = q.get("wish", []) + [u for u in r_.units if covered_by(pl.span, u.span)]
+            if almost_nothing_left(q["banned"], r_.span):      # the app's own ideas of what to skip would leave next to nothing: they stay in
+                q["banned"] = [pl.span for pl in r_.places if f"{k}-{pl.index}" in yours and choices.get(f"{k}-{pl.index}") == "skip"]
             q["banned"] += [sh.span for sh in r_.shots if sh.credits]   # credits, logos: never (with the words under them)
             q["protect"], less = fit_protect(r_, q["protect"], q.pop("wish", []), lmax)
             too_much = too_much or less
@@ -1294,6 +1304,7 @@ class Runs:
         self._step(rid, "edit", state="running")
         tick = self._ticker(rid, "edit")
         work = []
+        nothing: List[str] = []
         for k, q in enumerate(picks, 1):
             if cancel.is_set():
                 raise EditForgeError("Stopped.", "")
@@ -1303,6 +1314,10 @@ class Runs:
             if cancel.is_set() or not made:
                 raise EditForgeError("Stopped.", "")
             base = (f"{d['name']} - Short {k}" if cfg["mode"] == "movie" else x["name"])[:68]
+            made = {label: v_ for label, v_ in made.items() if story.total(v_.kept) >= 1.0}
+            if not made:                                  # every scene of it skipped: no empty short, the others go on
+                nothing.append(base)
+                continue
             proj = st.save_project(uuid.uuid4().hex[:12], {"name": base, "source": x["file"], "pieces": [{"start": a, "end": b}],
                                                            "settings": {}, "stage": "edit"})
             self._mark(proj["id"], rid)
@@ -1311,11 +1326,13 @@ class Runs:
             q["shift"] = info_["shift"]
             for label in made:
                 work.append({"q": q, "base": base, "label": label.capitalize(), "made": made[label], "clip": clip})
+        if not work:
+            raise EditForgeError("Every scene was skipped, so there is nothing to make a short from.", "Press Run again and keep some scenes, or use a longer clip.")
         n_ = lambda key: sum(int(w["made"].notes.get(key) or 0) for w in work)
-        shift_note = ", ".join(f"{q['shift']:.1f} s" for q in picks)
-        self._step(rid, "edit", state="done", progress=1.0,
+        shift_note = ", ".join(f"{q['shift']:.1f} s" for q in picks if "shift" in q)
+        self._step(rid, "edit", state="done", warn=bool(nothing), progress=1.0,
                    note=f"2-second sections, {len(work)} version{'s' if len(work) != 1 else ''}. {method.SHIFTS} starting points tried to the very end; the best: "
-                        f"first section {shift_note} long (0.0: a full one)." + (f" {round(air_s, 1)} s of dead air left out." if air_s > 0.05 else ""))
+                        f"first section {shift_note} long (0.0: a full one)." + (f" Nothing left of {', '.join(nothing)}: no short made of it." if nothing else "") + (f" {round(air_s, 1)} s of dead air left out." if air_s > 0.05 else ""))
         self._step(rid, "extend", state="done", progress=1.0,
                    note=f"{n_('finished')} lines finished, {n_('left_out')} left out as a whole (never half a line), {n_('hits')} hits seen landing.")
         self._step(rid, "long1", state="done", progress=1.0,

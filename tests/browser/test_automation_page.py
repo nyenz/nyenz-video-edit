@@ -248,8 +248,11 @@ def test_the_app_asks_you_about_scenes(live, page, film_id):
     page.locator(".auto-rev").first.locator("button", has_text="Skip").click()
     page.locator(".auto-review button", has_text="Go on with these").click()
     run = wait_done(live, rid)
-    assert run["state"] == "done", run.get("error")
     assert run["review"]["choices"][first["id"]] == "skip"
+    if len(run["review"]["rows"]) == 1:                                  # the whole film was one scene: no empty short, and it says why
+        assert run["state"] == "failed" and "Every scene was skipped" in run["error"] and not run["shorts"]
+        return
+    assert run["state"] == "done", run.get("error")
     v = run["shorts"][0]["versions"][0]
     proj = live.call("GET", f"/api/projects/{v['id']}")["project"]
     kept = sum(max(0, min(p["end"], first["end"]) - max(p["start"], first["start"])) for p in proj["pieces"] if not p["off"])

@@ -701,10 +701,21 @@ def blocks(c: Clip, k: Sequence[Span]) -> List[Block]:
     return out
 
 
+def lone_questions(c: Clip, k: Sequence[Span], lmin: float) -> List[Span]:
+    """A question whose answer is not in leaves the viewer waiting: it goes, while there is enough without it."""
+    k = S.norm(k)
+    for i, s in sorted(enumerate(c.says), key=lambda x: x[1].weight):
+        if s.pair > i and c.sent(k, i)[0] > 0.05 and c.sent(k, s.pair)[0] < 0.05 and not S.covered(c.protect, (s.a, s.b)) > 0.3:
+            new = S.sub(k, [around(c, s)])
+            if S.total(new) >= lmin:
+                k = new
+    return k
+
+
 def fit(c: Clip, k: Sequence[Span], lmin: float, lmax: float, own: Sequence[Span] = ()) -> Tuple[List[Span], Dict[str, int]]:
     """A strong start and end, then the weakest pieces go until the length fits."""
     notes = {"fit": 0, "start": 0, "end": 0}
-    k = S.norm(k)
+    k = lone_questions(c, k, lmin)
     bl = blocks(c, k)
     if not bl:
         return k, notes
@@ -730,16 +741,22 @@ def fit(c: Clip, k: Sequence[Span], lmin: float, lmax: float, own: Sequence[Span
         for i, b in enumerate(bl):
             if b.say >= 0 and c.says[b.say].pair >= 0:
                 worth[i] += 0.2
+        of = {b.say: i for i, b in enumerate(bl) if b.say >= 0}
+        for i, b in enumerate(bl):                       # a question and its answer stay or go together
+            j = of.get(c.says[b.say].pair, -1) if b.say >= 0 else -1
+            if j > i:
+                worth[i] = worth[j] = max(worth[i], worth[j]) * 0.5 + 0.5 * (worth[i] * b.size + worth[j] * bl[j].size) / max(0.1, b.size + bl[j].size)
         for i in sorted(worth, key=lambda i: worth[i]):
             if length <= lmax:
                 break
-            new = S.sub(k, bl[i].spans)
+            j = of.get(c.says[bl[i].say].pair, -1) if bl[i].say >= 0 else -1
+            new = S.sub(k, bl[i].spans + (bl[j].spans if j >= 0 else []))
             if S.total(new) < lmin:
                 continue
             k = new
             length = S.total(k)
             notes["fit"] += 1
-        k = clean(c, k)
+        k = clean(c, lone_questions(c, k, lmin))
     return k, notes
 
 
@@ -869,6 +886,10 @@ def score(c: Clip, v: Version, lmin: float, lmax: float) -> float:
 
 def make(c: Clip, lmin: float, lmax: float, both: bool = True, cancelled: Any = None, tick: Any = None) -> Tuple[Dict[str, Version], Dict[str, Any]]:
     """Odd (and Even), each made to the end from many starts; the start whose versions are the best is used for both."""
+    if S.total(S.sub([c.span], c.out)) < 0.25 * (c.b - c.a):       # nearly all of it is quiet: then quiet is what it is about
+        import numpy as np
+        c.out = list(c.banned)
+        c._maps(np)
     best: Optional[Tuple[float, float, Dict[str, Version]]] = None
     tried = []
     for i in range(SHIFTS):
