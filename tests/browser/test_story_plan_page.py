@@ -72,6 +72,24 @@ def test_read_the_plan_change_it_and_run_again(live, page, film_id):
     assert not page.errors, page.errors
 
 
+def test_a_guess_is_asked_about_and_not_used_before(live, page, film_id):
+    rid = live.call("POST", "/api/auto", {"source": film_id, "settings": {"shorts": 1, "lmin": 45, "lmax": 60, "versions": "odd", "ask": "never", "split": False}})["run"]["id"]
+    assert wait_done(live, rid)["state"] == "done"
+    guess = plan(film_id, guess=True, note="This is a guess: choose the right place in the plot, and the moments of it are used.")
+    guess["moments"][0]["on"] = False
+    live.state.auto._update(rid, state="review", know=KNOW, plans=[guess], review={"rows": [], "place": [1], "asked": 0, "plan": ""})
+    page.goto(f"{live.base}/?phase=auto")
+    box = page.locator(f'.plan-box[data-run="{rid}"]')
+    box.locator(".plan-clip").wait_for()                                               # open by itself: the app asks
+    assert "is a guess" in box.inner_text() and box.locator(".plan-moment.off").count() == 1
+    assert "Is this the right place in the plot?" in page.locator(".auto-run").first.inner_text()
+    box.locator("button", has_text="Yes, it is here").click()
+    page.wait_for_selector(".plan-box >> text=Chosen by you")
+    assert page.evaluate("(id) => PLAN_UI.changes[id][1].from", rid) == 1
+    live.state.auto._update(rid, state="done")
+    assert not page.errors, page.errors
+
+
 def test_the_length_is_told_before_it_starts(live, page):
     page.goto(f"{live.base}/?phase=auto")
     page.wait_for_selector("#create")

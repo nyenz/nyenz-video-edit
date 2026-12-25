@@ -170,3 +170,10 @@ def test_how_long_a_short_will_be():
     lo, hi = method.expect(150, 90, 100)
     assert 50 <= lo < hi < 70
     assert method.expect(600, 90, 100) == (90, 100)
+
+
+def test_yes_it_is_here_turns_a_guess_into_the_place():
+    m = movie()
+    q = picked(SP.Plan(where=(1, 2), guess=True, passage=m.plot[1:3], moments=[SP.Moment("x", (0, 4), 2.0, on=False)]))
+    assert R.change_plan(q, m, {"from": 1})
+    assert not q["plan"].guess and q["plan"].where[0] == 1 and all(x.on for x in q["plan"].moments)

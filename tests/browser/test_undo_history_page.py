@@ -41,8 +41,7 @@ def test_back_goes_back_on_one_kind_and_survives_closing(live, page, back_id):
     assert page.evaluate("() => kept()[1].tone") is None
     # the right-click menu of a section has its own Back
     page.evaluate("() => { S.sel = new Set([kept()[0]]); refreshAll({ keepVideo: true }); }")
-    box = page.query_selector("#laneV .clipb").bounding_box()
-    page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2, button="right")
+    page.locator("#laneV .clipb").first.click(button="right")                 # (a locator waits when the timeline is drawn again at that moment)
     page.hover(".menu.ctx:not(.sub) div[role=menuitem]:has-text('Back')")
     assert page.locator(".menu.ctx.sub div[role=menuitem]:has-text('Cuts')").count() == 1
     page.keyboard.press("Escape")

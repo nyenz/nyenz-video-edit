@@ -67,9 +67,9 @@ def test_automation_from_home_to_the_edit_page(live, page, film_id):
     assert run["shorts"] and all(len(s["versions"]) == 2 for s in run["shorts"])
     # the page shows it as ready, with every step ticked, without a reload
     page.wait_for_selector(".auto-run .pill >> text=Ready to check", timeout=15000)
-    page.locator(".auto-fold").first.click()                                            # the steps are folded: open them
+    page.locator(".auto-run .auto-fold:not(.plan-box .auto-fold)").first.click()                                            # the steps are folded: open them
     assert page.locator(".auto-lines li.done").count() == len(STEPS["movie"])
-    page.locator(".auto-fold").first.click()
+    page.locator(".auto-run .auto-fold:not(.plan-box .auto-fold)").first.click()
     assert page.locator(".auto-lines").count() == 0
     page.wait_for_selector(".auto-movie")                                              # what the movie was recognised as (or not)
     # the quiet middle (30..60 s) is left out of every version
