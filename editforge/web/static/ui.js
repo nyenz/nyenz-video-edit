@@ -261,14 +261,52 @@ function toast(text, bad, action) {
 // ------------------------------------------------------------------ top bar (same on every page)
 const APP_NAME = "Nyenz Edit";
 const PAGES = [["/", "Home", "home"], ["/clips", "Clips", "scissors"], ["/edit", "Edit", "layers"], ["/final", "Final", "check"]];
-/** Back: to the page you came from inside the app, or else to Home at this stage. */
+/** The pages you came through, each with where you were in it (tab, scroll, playhead...), so Back returns to that very place.
+ *  Kept for this window only. A page tells its place with Trail.place = () => ({...}) and reads Trail.was when you come back. */
+const Trail = {
+  KEY: "ef.trail", MAX: 40, was: null, place: null,
+  read() { try { const t = JSON.parse(sessionStorage.getItem(this.KEY) || "[]"); return Array.isArray(t) ? t : []; } catch (e) { return []; } },
+  write(t) { try { sessionStorage.setItem(this.KEY, JSON.stringify(t.slice(-this.MAX))); } catch (e) { /* storage may be off */ } },
+  here() { return location.pathname + (location.pathname === "/" ? "" : location.search); },
+  enter() {
+    const t = this.read(), url = this.here();
+    let nav = ""; try { nav = performance.getEntriesByType("navigation")[0].type; } catch (e) { /* old window */ }
+    let back = ""; try { back = sessionStorage.getItem("ef.back") || ""; sessionStorage.removeItem("ef.back"); } catch (e) { /* off */ }
+    const k = t.map((x) => x.u).lastIndexOf(url);
+    if (k >= 0 && (k === t.length - 1 || back === url || nav === "back_forward")) { t.length = k + 1; this.was = t[k].s || null; }     // back here, or loaded again
+    else t.push({ u: url });
+    this.write(t);
+    this.on = true;
+  },
+  /** Remember where you are on this page (called when you leave it). */
+  keep() {
+    if (!this.on) return;
+    const t = this.read(), top = t[t.length - 1];
+    if (!top) return;
+    top.u = this.here();                                            // (a page may give itself another address: a new project)
+    let s = {}; try { s = this.place ? this.place() : {}; } catch (e) { /* a page still loading */ }
+    top.s = s; this.write(t);
+  },
+  /** This page could not be shown (it moved, it is gone): Back must not lead to it. */
+  drop() { const t = this.read(); if (t.length && t[t.length - 1].u === this.here()) { t.pop(); this.write(t); } this.on = false; },
+  last() { const t = this.read(); return t.length > 1 ? t[t.length - 2].u : ""; },
+};
+window.addEventListener("pagehide", () => Trail.keep());
+window.addEventListener("pageshow", (e) => { if (e.persisted) { const t = Trail.read(), k = t.map((x) => x.u).lastIndexOf(Trail.here()); if (k >= 0) { t.length = k + 1; Trail.write(t); } } });
+/** Back: to the page you were on before this one, just as you left it; with none, to Home at this stage. */
 function goBack(active) {
-  const home = "/?phase=" + ({ "/clips": "clips", "/edit": "edit", "/final": "final", "/studio": "studio" }[active] || "clips");
-  let inApp = false;
-  try { inApp = !!document.referrer && new URL(document.referrer).origin === location.origin && new URL(document.referrer).pathname !== location.pathname; } catch (e) { /* no referrer */ }
-  if (inApp && history.length > 1) history.back(); else location.href = home;
+  const to = Trail.last();
+  if (to) {
+    Trail.keep();
+    const t = Trail.read(); t.pop(); Trail.write(t); Trail.on = false;
+    try { sessionStorage.setItem("ef.back", to); } catch (e) { /* off */ }
+    location.href = to; return;
+  }
+  if (active === "/" || location.pathname === "/") return;
+  location.href = "/?phase=" + ({ "/clips": "clips", "/edit": "edit", "/final": "final", "/studio": "studio" }[active] || "clips");
 }
 function topBar(active, extra) {
+  Trail.enter();
   const nav = el("nav", { class: "nav", "aria-label": "Pages" });
   PAGES.slice(1, 4).forEach(([href, name, ic], i) => nav.append(el("a", { href, class: active === href ? "on" : "", title: ["Stage 1: take clips out of a movie", "Stage 2: sections, versions and scenes", "Stage 3: sound, picture and export"][i] },
     el("span", { class: "n", text: String(i + 1) }), icon(ic, "s"), el("span", { text: name }))));
@@ -280,7 +318,7 @@ function topBar(active, extra) {
   const bar = el("header", { class: "top" }, back,
     el("a", { class: "brand", href: "/", title: "Home" }, el("img", { src: "/static/logo.svg", alt: "" }), el("span", { text: APP_NAME })),
     nav, studio, el("div", { class: "grow" }), Update.pill());
-  for (const x of extra || []) bar.append(x);
+  for (const x of extra || []) if (x) bar.append(x);
   bar.append(activityButton(), exportsButton());
   Exports.start(); Activity.start();
   document.body.prepend(bar);

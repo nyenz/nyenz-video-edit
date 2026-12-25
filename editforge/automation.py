@@ -443,6 +443,33 @@ def read_range(state: Any, file_id: str, a: float, b: float, cancel: Optional[th
                            moved=_moves_safe(path, a, b, cuts) if b - a <= 300 else None)
 
 
+def hear_range(state: Any, file_id: str, a: float, b: float) -> Any:
+    """A method.Clip of a..b of a video from its sound alone: the words, and the pauses between them (Remove micro pauses)."""
+    from .analysis import method, speech, story, talk, words as words_mod
+    from .core.media import probe_media
+    path = state.resolve_input(file_id)
+    info = probe_media(path)
+    if not info.has_audio:
+        raise EditForgeError("This video has no sound.", "Choose a video where someone talks.")
+    a, b = max(0.0, a), min(info.duration, b)
+    movie, parts = state.auto._origin(file_id)
+    hit = state.splitter.store.find(state.fingerprint(path), a, b)
+    q = {"stems": {"start": float(hit["start"]), "files": hit["files"]}} if hit else {}
+    from . import autoread as R
+    try:                                                 # every word needs its own time: subtitles have none, so speech to text goes first
+        ws = R.whisper_for(q, threading.Event())(path, a, b) if speech.whisper_available() else []
+    except Exception:  # noqa: BLE001 - the pauses are still heard
+        ws = []
+    lines = words_mod.from_words(ws) if ws else []
+    if not lines:
+        lines, _how = words_mod.get_lines(path, a, b, movie=movie, parts=parts, cache_dir=state.auto.folder / "cache", fingerprint=state.fingerprint)
+    pcm = talk.read_audio(hit["files"]["voices"], a - float(hit["start"]), b - a) if hit else talk.read_audio(path, a, b - a)
+    probs = talk.Listener().probs(pcm)
+    r = story.Reading(span=(a, b), lines=lines, score=lambda x, y: 0.5)
+    r.units = [story.Unit("sentence", (x + a, y + a), 0.6, core=(x + a + 0.08, y + a - 0.15)) for x, y in story.sentences(probs, talk.STEP, 0.0, b - a)]
+    return method.Clip(r, pcm=pcm, voices=bool(hit))
+
+
 def _hear_safe(path: str, a: float, b: float) -> Any:
     from .analysis import hear
     try:
@@ -493,6 +520,13 @@ def identify(d: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], List[str]]:
 
 
 # ------------------------------------------------------------------------------------------------ the runs
+def cuts_mark(proj: Dict[str, Any]) -> str:
+    """A short mark of a version's cuts: another mark, other cuts."""
+    import hashlib
+    on = [(round(float(p["start"]), 2), round(float(p["end"]), 2)) for p in proj.get("pieces") or [] if not p.get("off")]
+    return hashlib.sha1(repr(on).encode()).hexdigest()[:16]
+
+
 def clean_settings(raw: Any) -> Dict[str, Any]:
     raw = raw if isinstance(raw, dict) else {}
     try:
@@ -661,6 +695,8 @@ class Runs:
                                                       "message": j.get("message"), "error": j.get("error"), "file": fid} if j else None})
                 fp = projs.get(rec.get("project") or "")
                 rec["project_ok"] = bool(fp and not fp.get("trashed"))
+                now_ = projs.get(vid)                    # its cuts were changed in Edit after this Final was made
+                rec["edited"] = bool(rec.get("cuts") and now_ and cuts_mark(now_) != rec["cuts"])
                 rec.pop("trace", None)
                 finals[vid] = dict(rec, overall=round(ff, 4), eta=None if fe is None else round(fe))
             out.append(dict(d, finals=finals, shorts=shorts, settings=clean_settings(d.get("settings")), overall=round(f, 4),
@@ -743,6 +779,43 @@ class Runs:
             raise EditForgeError("This one is still working.", "Wait for it, or press Stop.")
         name = d.get("name") if d.get("typed") or not d.get("sources") else ""
         return self.start(d["source"], d.get("settings"), str(name or ""), d.get("sources") or None, d.get("hints") or None)
+
+    SCENE_MOST = 90.0            # seconds of a scene that are made ready to watch
+
+    def scene_clip(self, file_id: str, start: float, end: float) -> Dict[str, Any]:
+        """One scene as a small video that plays anywhere (Your choices: Play this scene). Kept for a few days."""
+        import subprocess
+        from .core.ffmpeg import get_tools
+        from .core.media import probe_media
+        path = self.state.resolve_input(file_id)
+        info = probe_media(path)
+        a = max(0.0, min(info.duration - 0.1, start))
+        n = max(0.2, min(self.SCENE_MOST, info.duration - a, end - a))
+        folder = self.folder / "cache" / "scenes"
+        folder.mkdir(parents=True, exist_ok=True)
+        for f in folder.glob("*.mp4"):
+            try:
+                if time.time() - f.stat().st_mtime > 3 * 86400:
+                    f.unlink()
+            except OSError:
+                pass
+        out = folder / f"{self.state.fingerprint(path)}-{int(a * 100)}-{int(n * 100)}.mp4"
+        if not out.is_file():
+            tmp = out.with_name(f"{uuid.uuid4().hex[:8]}.part.mp4")
+            cmd = [get_tools().ffmpeg, "-nostdin", "-v", "error", "-y", "-ss", f"{a:.3f}", "-t", f"{n:.3f}", "-i", path, "-map", "0:v:0?", "-map", "0:a:0?",
+                   "-vf", "scale='min(854,iw)':-2:flags=bilinear,format=yuv420p", "-c:v", "libx264", "-preset", "superfast", "-crf", "24",
+                   "-c:a", "aac", "-b:a", "128k", "-ac", "2", "-movflags", "+faststart", str(tmp)]
+            try:
+                done = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise EditForgeError("This scene could not be made ready to play.", str(exc)[:120])
+            if done.returncode or not tmp.is_file() or tmp.stat().st_size < 1000:
+                tmp.unlink(missing_ok=True)
+                raise EditForgeError("This scene could not be made ready to play.", (done.stderr or "").strip()[-160:])
+            tmp.replace(out)
+        else:
+            os.utime(out)
+        return {"file": self.state.link_file(str(out)), "seconds": round(n, 2), "cut": end - a > n + 0.5}
 
     def identify(self, rid: str, name: str) -> Dict[str, Any]:
         """You give the movie's name: it is looked up now. Run again edits with it."""

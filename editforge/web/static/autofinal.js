@@ -63,17 +63,19 @@ function finalRow(r, s, v) {
     else if (pj && pj.file) acts.append(btn("Watch the preview", { icon: "play", cls: "sm" + (f.state === "ready" ? " primary" : ""), onclick: () => watchFinal(v.name, pj.file, f, false, () => call("approve", "Approved. The full render has started.")) }));
     if (f.project_ok) acts.append(btn("Open", { icon: "sliders", cls: "sm ghost", title: "Open it in the Final page and change anything by hand", onclick: () => { location.href = "/final?p=" + f.project; } }));
     if (f.state === "ready" && f.project_ok) acts.append(btn("Approve", { icon: "check", cls: "sm", title: "Make the full video, in full quality", onclick: () => call("approve", "Approved. The full render has started.") }));
+    acts.append(btn("Back to Edit", { icon: "layers", cls: "sm ghost", title: "Open this version in Edit and change its cuts. This Final stays until you press Make again.", onclick: () => { location.href = "/edit?p=" + v.id; } }));
     acts.append(btn("Make again", { icon: "restore", cls: "sm ghost", title: "Start again from this version (another song or other settings). The one before goes to the trash.", onclick: again }));
   }
   const row = el("div", { class: "auto-fin" },
     el("div", { class: "auto-fin-top" },
       el("div", { class: "t" }, el("b", { class: "ellip", text: v.name }),
-        el("small", { class: "num", text: mss(v.length) + (n.mark ? " · mark " + n.mark + " of 100" : "") + (s.best && s.best === v.version ? " · the stronger one" : "") })),
+        el("small", { class: "num", text: mss(v.length) + (s.best && s.best === v.version ? " · the stronger one" : "") })),
       el("span", { class: "auto-word" + cls, text: label }), acts));
   if (f && f.state && (f.state !== "rendered" || finalBusy(f))) {
     if (f.state === "rendered") row.append(autoBar(f.render_job.progress || 0.005));
     else row.append(autoSteps(r.id + v.id, f.steps || [], f.state === "running" || f.state === "waiting", f.overall, f.eta, f.state === "waiting"));
   }
+  if (f && f.state && f.edited && (f.state === "ready" || f.state === "rendered")) row.append(el("p", { class: "auto-look", text: "You changed this version in Edit after this Final was made. Press Make again to use the new cuts." }));
   if (f && f.error && f.state === "failed") row.append(el("p", { class: "auto-err", text: f.error }));
   if (f && f.render_job && f.render_job.error && f.state === "rendered") row.append(el("p", { class: "auto-err", text: f.render_job.error }));
   if (f && (f.state === "ready" || f.state === "rendered") && (f.checks || []).length) row.append(el("p", { class: "auto-look", text: "Look at: " + f.checks.join("; ") + "." }));

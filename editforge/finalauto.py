@@ -538,6 +538,8 @@ class FinalMaker:
         info = probe_media(src)
         if not info.has_video:
             raise EditForgeError("This version has no picture.", "")
+        from .automation import cuts_mark
+        self._put(rid, vid, cuts=cuts_mark(ver))
         proj = project_mod.clean_project(ver, info.duration)
         pieces = [p for p in proj["pieces"] if not p["off"]]
         if not pieces:

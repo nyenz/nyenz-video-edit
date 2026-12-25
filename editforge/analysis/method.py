@@ -39,7 +39,7 @@ BIT = 0.4                   # a piece without words shorter than this is a flash
 MICRO = 0.08                # the smallest cut (two frames)
 BREATH = 0.03               # of a pause stays at each side of a micro cut
 PAUSE = 0.12                # quiet this long between two words is a micro pause
-FAR = 0.30                  # at most this share of an edit may come from outside its own sections
+FAR = 0.28                  # at most this share of an edit may come from outside its own sections
 FILLERS = {"um", "uh", "erm", "er", "ah", "uhm", "hmm", "mm", "mhm"}
 PHRASES = (("you", "know"), ("i", "mean"), ("you", "see"), ("sort", "of"), ("kind", "of"))
 
@@ -355,7 +355,7 @@ def extend(c: Clip, own: Sequence[Span]) -> Tuple[List[Span], Dict[str, int], Li
     """Lines finished or left out, hits seen landing. Returns (spans, counts, own sections)."""
     k = S.sub(own, c.out)
     notes = {"finished": 0, "left_out": 0, "hits": 0}
-    foreign, size = 0.0, max(1.0, S.total(k))
+    size = max(1.0, S.total(k))
     asks = []
     for i, s in enumerate(c.says):
         got, whole = c.sent(k, i)
@@ -374,23 +374,24 @@ def extend(c: Clip, own: Sequence[Span]) -> Tuple[List[Span], Dict[str, int], Li
         asks.append((good, i, need))
     asks.sort(key=lambda x: -x[0])
     done = set()
+    mine = S.sub(own, c.out)
+    away = lambda x: S.total(x) - inside(x, mine)            # seconds that are not from its own sections
     for good, i, need in asks:
         if i in done:
             continue
         s = c.says[i]
-        room = foreign + need <= FAR * 0.9 * size
-        if good >= 0.42 and room:
-            k = S.add(k, S.sub([around(c, s)], c.banned))
-            foreign += need
+        new = S.add(k, S.sub([around(c, s)], c.banned)) if good >= 0.42 else k
+        if good >= 0.42 and away(new) <= FAR * size:
+            k = new
             notes["finished"] += 1
             done.add(i)
             j = s.pair                                   # a question wants its answer
             if j >= 0 and j not in done:
                 o = c.says[j]
                 got, whole = c.sent(k, j)
-                if whole - got <= 2.5 and foreign + whole - got <= FAR * size and not S.inter([(o.a, o.b)], c.banned):
-                    k = S.add(k, [around(c, o)])
-                    foreign += whole - got
+                new = S.add(k, [around(c, o)])
+                if whole - got <= 2.5 and away(new) <= FAR * size and not S.inter([(o.a, o.b)], c.banned):
+                    k = new
                     done.add(j)
         else:
             a, b = (s.a, s.b)
@@ -887,3 +888,27 @@ def make(c: Clip, lmin: float, lmax: float, both: bool = True, cancelled: Any = 
     if best is None:
         return {}, {"shift": 0.0, "tried": 0}
     return best[2], {"shift": best[1], "tried": len(tried), "scores": tried}
+
+
+# ------------------------------------------------------------------------------------------------ by hand: Remove micro pauses
+TALKING = 1.5               # a longer quiet than this is not a pause in the talk: something is shown there
+
+
+def no_pauses(c: Clip, a: float, b: float) -> Tuple[List[Span], Dict[str, int]]:
+    """a..b without the tiny silences between words (a breath stays at each side) and without um, uh and doubled words."""
+    ends = [s.b for s in c.says]
+    cut: List[Span] = []
+    pauses = 0
+    for x, y in c.pauses:
+        x0, y0 = max(a, x), min(b, y)
+        if y0 - x0 < PAUSE or y - x > TALKING or not any(s.a - 0.5 < y and s.b + 0.5 > x for s in c.says):
+            continue
+        between = any(x - 0.15 <= e <= y + 0.15 for e in ends)     # after a sentence a little more air stays
+        lead, tail = (0.10, 0.08) if between else (0.04, 0.04)
+        lo, hi = (x0 if x0 > x + 1e-6 or x0 == a else x + lead), (y0 if y0 < y - 1e-6 or y0 == b else y - tail)
+        if hi - lo >= MICRO:
+            cut.append((lo, hi))
+            pauses += 1
+    fill = [sp for sp, _v in spare_words(c, 0, len(c.words)) if sp[0] >= a - 0.02 and sp[1] <= b + 0.02]
+    left = [s for s in S.sub([(a, b)], S.norm(cut + fill)) if s[1] - s[0] >= 0.06]
+    return left, {"pauses": pauses, "fillers": len(fill)}
