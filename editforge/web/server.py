@@ -2045,6 +2045,8 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"error": message, "fix": fix, "line": line, "details": details}, status)
 
     def _fail(self, exc: Exception) -> None:
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+            return                                       # the page was left before its answer was sent: nobody is there to tell
         if isinstance(exc, EditForgeError):
             self._error(400, exc.message, exc.fix, exc.line, (exc.details or "")[-1500:])
         else:

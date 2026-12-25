@@ -112,8 +112,10 @@ def test_the_three_buttons_in_order(live, page, movie_id):
     page.wait_for_selector(".toast:has-text('already made')")
     assert page.locator("#secVersionList .vcard").count() == 3
     assert page.locator("#secVersionList .vnext.good").count() == 1          # the one that is in Final says so
-    # Back goes to Home at this stage
+    # Back goes to the page before (1.50: the version you came from), then on to the ones before that
     page.click("#backBtn")
+    page.wait_for_url(f"**/edit?p={vid}")
+    page.goto(f"{live.base}/?phase=edit")
     page.wait_for_selector(".vfolder")
     # Home, Edit: one folder for the video, with the original, Odd and Even inside, each with its level
     folder = page.locator(".vfolder").first
