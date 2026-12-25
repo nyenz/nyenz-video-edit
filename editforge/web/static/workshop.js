@@ -174,6 +174,7 @@ async function newProject(fileId) {
     const d = typeof fileId === "string" ? { id: fileId } : await chooseFile("video");
     if (!d) return;
     const r = await api("/api/clipsets", { method: "POST", json: { source: d.id } });
+    if (location.search.includes("open=")) Trail.drop();          // that address makes a new project: Back must not go there
     location.href = "/clips?c=" + r.clipset.id;
   } catch (e) { toast(errText(e), true); }
 }
@@ -1071,8 +1072,13 @@ function wire() {
   requestAnimationFrame(loop);
   const params = new URLSearchParams(location.search);
   const id = params.get("c"), open = params.get("open");
-  if (id) await openClipset(id);
+  if (id) {
+    await openClipset(id);
+    const was = Trail.was;                         // back from another page: the same moment and zoom
+    if (was) { if (was.pps) setZoom(was.pps); if (was.t) { if (video.readyState) seek(was.t); else video.addEventListener("loadedmetadata", () => setTimeout(() => seek(was.t), 0), { once: true }); } }
+  }
   else if (open) await newProject(open);           // "cut clips from this video" (from Exports)
   else { renderTabs(); await chooser(); }
+  Trail.place = () => ({ t: +(video.currentTime || 0).toFixed(3), pps: C.pps });
   window.__clips = { C, video };                    // for the tests
 })();

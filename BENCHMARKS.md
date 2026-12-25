@@ -9,6 +9,22 @@ something faster:
 3. Add a test that keeps the two ways equal, and write the numbers here.
 4. A quicker way that can fail (another engine, the graphics chip) always has the plain way behind it.
 
+## 1.50.0: the method kept to the end
+Measured on the finished edits (Odd and Even) of "Night of the Living Dead" (two parts of the 96 min film) and "Tears of Steel" (4 min).
+
+| | 1.49.0 | 1.50.0 |
+|---|---|---|
+| Longest piece without a cut of ours | 62.8 s | 2.9 s |
+| Share of the time in pieces over 2.5 s | 65 to 98 % | a few pieces of 2.5 to 2.9 s |
+| Seconds from the version's own sections | 49 to 63 % (chance is 50 %) | 67 to 93 % |
+| What Odd and Even share | 46 to 99 % | 9 to 35 % |
+| Taken out by the 4th second | mostly put back again | 22 to 26 % |
+| Lines left in part | 0 | 0 |
+| Trying 20 starting points to the end | - | 4 to 6 s a clip |
+
+Do the micro cuts hurt the words? The kept words of four edits, heard again by speech to text: 10 to 15 % differ with the micro cuts,
+12 to 16 % with the same pauses left in. They do not.
+
 ## 1.49.0: a faster engine for the AI models, and more done side by side
 2 processor threads, no graphics chip, "Night of the Living Dead" (96 min) and "Tears of Steel". Old = 1.48.0.
 

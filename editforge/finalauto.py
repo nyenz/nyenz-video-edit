@@ -369,7 +369,8 @@ def inspect(path: str, seconds: float) -> List[str]:
     return out
 
 
-STEPS = (("load", "Load the approved version", 0.01), ("copy", "Read its pictures", 0.03), ("picture", "Picture check", 0.03),
+LOST_MOST = 0.2             # the split is not used when more than this share of the talk is missing from the voices
+STEPS = (("load", "Load the approved version", 0.01), ("copy", "Read its pictures", 0.03), ("picture", "Picture check", 0.03), ("join", "Join the scenes again", 0.001),
          ("subjects", "Find who to follow", 0.08), ("talkers", "Who is talking", 0.08), ("track", "The camera: still, pan, follow", 0.01),
          ("framing", "Make sense: framing", 0.01), ("cuts", "Make sense: across cuts", 0.01), ("layout", "Layout", 0.01), ("look", "Look", 0.01),
          ("sound", "Voices, music and effects apart", 0.45), ("captions", "Captions", 0.06), ("song", "Your song", 0.03),
@@ -516,6 +517,13 @@ class FinalMaker:
         finally:
             shutil.rmtree(self.runs.folder / "work" / f"final-{vid}", ignore_errors=True)
 
+    def _cuts_of(self, rid: str, vid: str) -> List[float]:
+        """The movie's shot changes in this short, as Edit found them ([]: an older automation)."""
+        for s in self.runs.load(rid).get("shorts") or []:
+            if vid in (s.get("versions") or []):
+                return [float(c) for c in s.get("cuts") or []]
+        return []
+
     def _work_inside(self, rid: str, vid: str, cancel: threading.Event) -> None:
         from . import automation as A, autoread as R
         from .analysis import camera, scan, speaker as speaker_mod, talk, words as words_mod, subjects as SU
@@ -531,6 +539,8 @@ class FinalMaker:
         info = probe_media(src)
         if not info.has_video:
             raise EditForgeError("This version has no picture.", "")
+        from .automation import cuts_mark
+        self._put(rid, vid, cuts=cuts_mark(ver))
         proj = project_mod.clean_project(ver, info.duration)
         pieces = [p for p in proj["pieces"] if not p["off"]]
         if not pieces:
@@ -571,7 +581,17 @@ class FinalMaker:
                         p["end"] = round(p["end"] - 1 / 12, 4)
                     trimmed += 1
         real = letterbox(work.path, a0 - off, b0 - off)
-        levels = [bright(p["start"], p["end"]) for p in pieces]
+        # the edit is one long video again: pieces of the same shot are one scene, whatever small cuts are in it
+        cuts = self._cuts_of(rid, vid) or ([t for t, _k in A.part_cuts(feats)] if feats is not None else [])
+        scenes = camera.joined(pieces, cuts)
+        spans = [(pieces[g[0]]["start"], pieces[g[-1]]["end"]) for g in scenes]
+        one = [bright(p["start"], p["end"]) for p in pieces]
+        levels = list(one)
+        for g in scenes:                                   # one scene, one brightness
+            size = sum(pieces[i]["end"] - pieces[i]["start"] for i in g) or 1.0
+            same = sum(one[i] * (pieces[i]["end"] - pieces[i]["start"]) for i in g) / size
+            for i in g:
+                levels[i] = same
         tick(1.0)
         dark = sum(1 for v in levels if v < 0.2)
         self._step(rid, vid, "picture", state="done", progress=1.0,
@@ -579,18 +599,29 @@ class FinalMaker:
                         + (f"Black bars: the picture is {round(real * 100)} % of the height (kept out of the strip). " if real < 0.97 else "No black bars. ")
                         + (f"{dark} dark shot(s)." if dark else ""))
         self._check(cancel)
+        small = len(pieces) - len(scenes)
+        self._step(rid, vid, "join", state="done", progress=1.0,
+                   note=f"{len(pieces)} pieces put back together as {len(scenes)} scenes" + (f": {small} cuts lie inside a scene, and the camera goes on through them." if small else "."))
 
         # 3. find who to follow: people and things, a few times a second
         self._step(rid, vid, "subjects", state="running")
         tick = self._tick(rid, vid, "subjects")
         samples: Dict[float, Any] = {}
         said = ""
+        looked: List[Tuple[float, float]] = []             # the pieces, and the short gaps inside a scene (long gaps are never seen)
+        for g in scenes:
+            for n, i in enumerate(g):
+                x, y = pieces[i]["start"], pieces[i]["end"]
+                if n and x - looked[-1][1] <= 1.0:
+                    looked[-1] = (looked[-1][0], y)
+                else:
+                    looked.append((x, y))
         if D["track"]:
             try:
                 if not SU.ready(st.home):
                     SU.download(st.home, lambda f: tick(0.2 * f))
                 got = SU.Finder(st.home / "subjects", st.home).find(work.path, f"{st.fingerprint(src)}-w{int(off * 1000)}",
-                                                                   [(p["start"] - off, p["end"] - off) for p in pieces], info.width, info.height,
+                                                                   [(x - off, y - off) for x, y in looked], info.width, info.height,
                                                                    progress=lambda f: tick(0.2 + 0.8 * f), cancel=cancel)
                 samples = {round(t + off, 4): v for t, v in got.items()}
             except Exception as exc:  # noqa: BLE001 - no model, no internet: the middle is shown, and said so
@@ -611,26 +642,26 @@ class FinalMaker:
                 if speaker_mod.available():
                     hit = st.splitter.store.find(st.fingerprint(src), a0, b0)
                     lis = talk.Listener()
-                    for k, p in enumerate(pieces):
+                    for k, (x, y) in enumerate(spans):
                         self._check(cancel)
-                        if p["end"] - p["start"] >= 0.5:
-                            pr = lis.probs(talk.read_audio(src, p["start"], p["end"] - p["start"]))
+                        if y - x >= 0.5:
+                            pr = lis.probs(talk.read_audio(src, x, y - x))
                             if hit and not (len(pr) and max(pr) > 0.5):
-                                pr = lis.probs(talk.read_audio(hit["files"]["voices"], p["start"] - float(hit["start"]), p["end"] - p["start"]))
+                                pr = lis.probs(talk.read_audio(hit["files"]["voices"], x - float(hit["start"]), y - x))
                             if len(pr) and max(pr) > 0.5:
-                                tk = speaker_mod.find(work.path, p["start"] - off, p["end"] - off, [], cancel, sound=src, sound_shift=off,
+                                tk = speaker_mod.find(work.path, x - off, y - off, [], cancel, sound=src, sound_shift=off,
                                                       voices=(hit["files"]["voices"], off - float(hit["start"])) if hit else None)
                                 if tk is not None and any(v >= 0 for v in tk.talker):
                                     tk.start += off
                                     talkers[k] = tk
-                        tick((k + 1) / len(pieces))
+                        tick((k + 1) / len(spans))
                 else:
                     said = "The face finder is not on this computer. "
             except Exception as exc:  # noqa: BLE001 - said in the note
                 self._check(cancel)
                 said = "Who is talking could not run (" + (getattr(exc, "message", None) or str(exc))[:80] + "). "
         self._step(rid, vid, "talkers", state="done", progress=1.0, warn=bool(said),
-                   note=said + f"Someone is seen talking in {len(talkers)} of {len(pieces)} sections.")
+                   note=said + f"Someone is seen talking in {len(talkers)} of {len(scenes)} scenes.")
         self._check(cancel)
 
         # 4-7. tracking, framing, across cuts, layout
@@ -640,47 +671,47 @@ class FinalMaker:
                                          "mask": {"shape": "strip", "x": 0.5, "y": D["strip_y"], "w": 1.0, "h": D["strip"], "feather": D["feather"]}})
         shw = share(info.width, info.height, scale)
         lim = max(0.0, shw - 1)
-        # 4. the camera: one way of moving for each look (still, pan or follow); from face to face it cuts
+        # 4. the camera, planned once for every scene: one way of moving for each look (still, pan or follow); from face to face it cuts
         self._step(rid, vid, "track", state="running")
         plans: List[Tuple[List[Tuple[float, float]], List[str]]] = []
         ways: Dict[str, int] = {}
-        for k, p in enumerate(pieces):
-            other = SU.range_path(samples, p["start"], p["end"], [], D["follow_who"], D["follow_feel"], D["follow_room"]) if samples else []
-            pts, how = camera.plan(p["start"], p["end"], 1.0 / shw, talkers.get(k), other) if D["track"] and lim > 0 else ([], [])
+        for k, (x, y) in enumerate(spans):
+            other = SU.range_path(samples, x, y, [], D["follow_who"], D["follow_feel"], D["follow_room"]) if samples else []
+            pts, how = camera.plan(x, y, 1.0 / shw, talkers.get(k), other) if D["track"] and lim > 0 else ([], [])
             plans.append((pts, how))
             for w in how:
                 ways[w] = ways.get(w, 0) + 1
         jumps = sum(max(0, len(h) - 1) for _p, h in plans)
         self._step(rid, vid, "track", state="done", progress=1.0,
                    note=(f"{ways.get('still', 0)} looks held still, {ways.get('pan', 0)} smooth pans, {ways.get('follow', 0)} followed; "
-                         f"{len(talkers)} sections look at the face that is talking" + (f", {jumps} cuts from one face to another." if jumps else ".")) if ways else
+                         f"{len(talkers)} scenes look at the face that is talking" + (f", {jumps} cuts from one face to another." if jumps else ".")) if ways else
                    "The middle is shown.")
 
         # 5. framing makes sense: two people who talk over each other are shown together, wider
         self._step(rid, vid, "framing", state="running")
         tracked = wide = middle = 0
-        for k, (p, (path, how)) in enumerate(zip(pieces, plans)):
+        for k, (g, (x0, y0), (path, how)) in enumerate(zip(scenes, spans, plans)):
             own_scale = scale
-            if len(how) >= 3 and k in talkers and (p["end"] - p["start"]) / len(how) < 1.6:      # back and forth too fast to cut between
+            if len(how) >= 3 and k in talkers and (y0 - x0) / len(how) < 1.6:      # back and forth too fast to cut between
                 xs = [c for _t, c in path]
                 spread = max(xs) - min(xs) + 0.5 / shw
                 if spread < 0.95:
                     own_scale = round(max(1.0 / share(info.width, info.height, 1.0), scale * 0.62, scale * min(1.0, 1.0 / (spread * shw))), 4)
                     mid = (max(xs) + min(xs)) / 2
-                    path = [(p["start"], mid), (p["end"], mid)]
-                    wide += 1
+                    path = [(x0, mid), (y0, mid)]
+                    wide += len(g)
             own_shw = share(info.width, info.height, own_scale)
             lm = max(0.0, own_shw - 1)
-            place: Dict[str, Any] = {"x": 0.0, "y": 0.0, "scale": own_scale, "rotate": 0.0}
-            if path:
-                pts = [[round(t, 4), round(max(-lm, min(lm, -(cx - 0.5) * own_shw * 2)), 5), 0.0] for t, cx in path]
-                if len(pts) == 1:
-                    pts.append([p["end"], pts[0][1], 0.0])
-                place["track"] = {"path": pts, "found": 1, "axes": "x", "auto": True, "base": 0.0}
-                tracked += 1
-            else:
-                middle += 1
-            p["place"] = place
+            for i in g:                                    # every piece takes its own part of its scene's camera
+                p = pieces[i]
+                place: Dict[str, Any] = {"x": 0.0, "y": 0.0, "scale": own_scale, "rotate": 0.0}
+                if path:
+                    pts = [[t, round(max(-lm, min(lm, -(cx - 0.5) * own_shw * 2)), 5), 0.0] for t, cx in camera.part(path, p["start"], p["end"])]
+                    place["track"] = {"path": pts, "found": 1, "axes": "x", "auto": True, "base": 0.0}
+                    tracked += 1
+                else:
+                    middle += 1
+                p["place"] = place
         self._step(rid, vid, "framing", state="done", progress=1.0,
                    note=f"{tracked} sections framed on someone or something, {wide} shown wider so two people fit, {middle} with nothing to follow (the middle).")
         self._step(rid, vid, "cuts", state="running")
@@ -744,8 +775,16 @@ class FinalMaker:
                 raise
             except Exception as exc:  # noqa: BLE001
                 sound_note = "The sound could not be split (" + str(exc)[:80] + "): the original sound is used. "
-        self._step(rid, vid, "sound", state="done", progress=1.0,
-                   note=sound_note + (f"Split into voices, music, effects: voices {int(D['voices'] * 100)} %, effects {int(D['effects'] * 100)} %, "
+        lost_note = ""
+        if split_id:                                       # an old or noisy sound: the splitter takes part of the talk for noise
+            hit = st.splitter.store.resolve(split_id)
+            lost = R.lost_talk(src, hit["files"]["voices"], float(hit["start"]), [(p["start"], p["end"]) for p in pieces])
+            if lost > LOST_MOST:
+                split_id = ""
+                lost_note = (f"Splitting this sound loses {round(100 * lost)} % of the talk (old or noisy sound), so the movie's own sound is used: "
+                             "every word stays, and its music cannot be lowered. ")
+        self._step(rid, vid, "sound", state="done", progress=1.0, warn=bool(lost_note),
+                   note=sound_note + lost_note + (f"Split into voices, music, effects: voices {int(D['voices'] * 100)} %, effects {int(D['effects'] * 100)} %, "
                                       f"the movie's music {int(D['movie_music'] * 100)} %; voices cleaned ({D['noise']} noise removal)." if split_id else
                                       ("No sound." if not info.has_audio else "")))
         self._check(cancel)
@@ -764,7 +803,7 @@ class FinalMaker:
             except Exception as exc:  # noqa: BLE001 - said in the note
                 self._check(cancel)
                 bad = (getattr(exc, "message", None) or str(exc))[:120]
-            kept_lines = [l for l in lines if any(min(l.end, p["end"]) - max(l.start, p["start"]) > 0.5 * (l.end - l.start) for p in pieces)]
+            kept_lines = words_mod.still_said(lines, [(p["start"], p["end"]) for p in pieces])
             cues = [c for l in kept_lines for c in words_mod.chunks(l)]
             if cues:
                 f = self.runs.folder / "captions" / f"{vid}.srt"
@@ -818,7 +857,9 @@ class FinalMaker:
                     talking = any(v > 0.5 for v in pr)
                 new_end = p["end"] + delta * p["speed"]
                 clash = any(q is not p and q["start"] < new_end and q["end"] > p["end"] for q in pieces) if delta > 0 else False
-                if talking or clash or new_end - p["start"] < 0.4 or new_end > info.duration:
+                nxt = pieces[i + 1]                        # two pieces that would touch are one: never longer than the rule
+                shut = delta > 0 and nxt["start"] >= p["end"] - 1e-6 and nxt["start"] - new_end < 0.06 and nxt["start"] - p["end"] > 0.02
+                if talking or clash or shut or new_end - p["start"] < 0.4 or new_end > info.duration or (delta > 0 and new_end - p["start"] > 3.0):
                     kept_still += 1
                     continue
                 p["end"] = round(new_end, 4)
@@ -892,12 +933,14 @@ class FinalMaker:
             notes.append("the picture is enlarged a lot (it may look soft)")
         if cap_id == "off" and D["captions"]:
             notes.append("no captions (no words were found)")
-        if D["split"] and info.has_audio and not split_id:
+        if lost_note:
+            notes.append("the movie's own sound is used (splitting it lost words), so its music is not lowered")
+        elif D["split"] and info.has_audio and not split_id:
             notes.append("the sound was not split (the movie's music is not lowered)")
         if rec.get("song") and not layers:
             notes.append("the song could not be placed")
         if total < 60 or total > 140:
-            notes.append(f"{int(total)} s long (a short is best 1:30–1:50)")
+            notes.append(f"{int(total)} s long (a short is best 1:30–1:40)")
         first = pieces[0]
         if not (first.get("place") or {}).get("track") and D["track"]:
             notes.append("the first seconds have nothing to follow")

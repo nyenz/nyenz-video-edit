@@ -1302,18 +1302,42 @@ class AppState:
             proj = project_mod.clean_project(self.load_project(pid), 1e9)
             st = proj["settings"]
             cuts = SU._scene_cuts(self.home / "scenes", job["fp"])
-            paths = []
+            paths: List[Any] = [None] * len(proj["pieces"])
+            free = []                                    # the sections that are followed by themselves
             for i, p in enumerate(proj["pieces"]):
                 if p["off"]:
-                    paths.append(None)
                     continue
-                hint = near[i] if near and i < len(near) else None
                 if p["follow"]["mode"] == "object" and p["follow"]["path"]:
-                    paths.append([[t, x] for t, x, _y in p["follow"]["path"]])
-                    continue
-                who = "faces" if p["follow"]["mode"] == "face" else st["follow_who"]
-                paths.append([list(q) for q in SU.range_path(job["samples"], p["start"], p["end"], cuts, who, st["follow_feel"], st["follow_room"], hint)])
+                    paths[i] = [[t, x] for t, x, _y in p["follow"]["path"]]
+                else:
+                    free.append(i)
+            ps = proj["pieces"]
+            made = SU.joined_paths(job["samples"], [(ps[i]["start"], ps[i]["end"]) for i in free], cuts,
+                                   ["faces" if ps[i]["follow"]["mode"] == "face" else st["follow_who"] for i in free], st["follow_feel"], st["follow_room"],
+                                   [near[i] if near and i < len(near) else None for i in free])
+            for i, path in zip(free, made):
+                paths[i] = [list(q) for q in path]
             out["paths"] = paths
+        return out
+
+    # ---- the cut pattern (right-click, Cut in a pattern): your numbers stay until you change them
+    PATTERN = {"keep": 0.5, "cut": 3.0, "unit": "frames"}
+
+    def cut_pattern(self) -> Dict[str, Any]:
+        try:
+            return self._clean_pattern(json.loads((self.home / "cut-pattern.json").read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            return dict(self.PATTERN)
+
+    def _clean_pattern(self, raw: Any) -> Dict[str, Any]:
+        raw = raw if isinstance(raw, dict) else {}
+        unit = "s" if raw.get("unit") == "s" else "frames"
+        cut = max(0.02, min(60.0, _float(raw.get("cut"), 3.0)))
+        return {"keep": round(max(0.1, min(60.0, _float(raw.get("keep"), 0.5))), 3), "cut": float(max(1, round(cut))) if unit == "frames" else round(cut, 3), "unit": unit}
+
+    def save_cut_pattern(self, raw: Any) -> Dict[str, Any]:
+        out = self._clean_pattern(raw)
+        atomic_write_json(self.home / "cut-pattern.json", out)
         return out
 
     HISTORY_MAX = 4_000_000            # bytes of Back history kept per project
@@ -2021,6 +2045,8 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"error": message, "fix": fix, "line": line, "details": details}, status)
 
     def _fail(self, exc: Exception) -> None:
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+            return                                       # the page was left before its answer was sent: nobody is there to tell
         if isinstance(exc, EditForgeError):
             self._error(400, exc.message, exc.fix, exc.line, (exc.details or "")[-1500:])
         else:
@@ -2247,6 +2273,10 @@ class Handler(BaseHTTPRequestHandler):
                 if self._guard() is None:
                     return
                 self._json({"runs": self.state.auto.view()})
+            elif path == "/api/cut-pattern":
+                if self._guard() is None:
+                    return
+                self._json({"pattern": self.state.cut_pattern()})
             elif path == "/api/auto/final/defaults":
                 if self._guard() is None:
                     return
@@ -2503,6 +2533,21 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 bits = path.split("/")
                 self._json({"final": getattr(self.state.auto.final, bits[6])(bits[3], bits[5])})
+            elif path == "/api/cut-pattern":
+                data = self._read_json()
+                if data is None:
+                    return
+                self._json({"pattern": self.state.save_cut_pattern(data)})
+            elif path == "/api/auto/scene":
+                data = self._read_json()
+                if data is None:
+                    return
+                self._json(self.state.auto.scene_clip(str(data.get("file") or ""), _float(data.get("start"), 0.0), _float(data.get("end"), 0.0)))
+            elif re.fullmatch(rf"/api/projects/{PROJECT_ID}/back-to-edit", path):
+                data = self._read_json()
+                if data is None:
+                    return
+                self._json(self._back_to_edit(self.state.load_project(path.split("/")[3]), data))
             elif path == "/api/improve":
                 data = self._read_json()
                 if data is None:
@@ -2746,7 +2791,7 @@ class Handler(BaseHTTPRequestHandler):
         src = st.resolve_input(str(proj.get("source") or ""))
         info = probe_media(src)
         if what == "to-final":
-            return self._to_final(proj)
+            return self._to_final(proj, bool(data.get("new")))
         action = str(data.get("action") or "")
         # the page sends what it is showing (it may not be saved yet)
         cur = project_mod.clean_project({"source": proj["source"], "pieces": data.get("pieces", proj.get("pieces")),
@@ -2794,21 +2839,52 @@ class Handler(BaseHTTPRequestHandler):
             return {"state": "ready", "pieces": new, "scenes": count, "cuts": len(status["scenes"])}
         raise EditForgeError("I don't know that action.", "Reload the page and try again.")
 
-    def _to_final(self, proj: Dict[str, Any]) -> Dict[str, Any]:
+    def _to_final(self, proj: Dict[str, Any], again: bool = False) -> Dict[str, Any]:
         """Send an Edit version on to Final: a Final project that starts from the same plan (nothing is rendered)."""
         st = self.state
         if (proj.get("stage") or "edit") == "final":
             raise EditForgeError("This one is already in Final.", "Open it from the Final tab.")
         if proj.get("stage") == "studio":
             raise EditForgeError("Studio projects are not sent to Final.", "Export it from Studio: it has every Final tool.")
-        for d in st.all_projects():                     # sent before: open that one, never a second copy of the same thing
+        on = lambda d: [(round(float(p["start"]), 2), round(float(p["end"]), 2)) for p in d.get("pieces") or [] if not p.get("off")]
+        for d in [] if again else st.all_projects():    # sent before: open that one, never a second copy of the same thing
             if d.get("parent") == proj["id"] and d.get("stage") == "final" and not d.get("trashed"):
-                return {"project": {"id": d["id"], "name": d.get("name")}, "existing": True}
+                return {"project": {"id": d["id"], "name": d.get("name")}, "existing": True, "differs": on(d) != on(proj)}
         new = st.save_project(uuid.uuid4().hex[:12], {"name": proj.get("name"), "source": proj["source"], "pieces": proj.get("pieces"),
                                                       "steps": proj.get("steps"), "rule": proj.get("rule"), "settings": proj.get("settings"),
                                                       "texts": proj.get("texts"), "stage": "final", "parent": proj["id"],
                                                       "version": proj.get("version") or ""})
         return {"project": {"id": new["id"], "name": new["name"]}}
+
+    def _back_to_edit(self, proj: Dict[str, Any], data: Dict[str, Any]) -> Dict[str, Any]:
+        """Final -> Edit: the Edit version this Final came from (taken out of the trash if it is there; made again from the
+        Final when it is gone). The Final is not touched. {"look": true}: only tell if the cuts differ."""
+        st = self.state
+        if proj.get("stage") != "final":
+            raise EditForgeError("Only a Final goes back to Edit.", "")
+        old = None
+        pid = str(proj.get("parent") or "")
+        if pid:
+            try:
+                old = st.load_project(pid)
+            except EditForgeError:
+                old = None
+        if old is not None and (old.get("stage") or "edit") != "edit":
+            old = None
+        on = lambda d: [(round(float(p["start"]), 2), round(float(p["end"]), 2)) for p in d.get("pieces") or [] if not p.get("off")]
+        if data.get("look"):
+            return {"found": old is not None, "differs": bool(old is not None and on(old) != on(proj)), "name": (old or proj).get("name")}
+        if old is not None:
+            back = bool(old.get("trashed"))
+            if back:
+                st.edit_project(old["id"], trashed=0)
+            return {"id": old["id"], "name": old.get("name"), "restored": back, "made": False}
+        name = re.sub(r"\s*-\s*Final$", "", str(proj.get("name") or "Video"))[:80]
+        keep = ("start", "end", "off", "speed", "reverse", "volume", "mute")
+        new = st.save_project(uuid.uuid4().hex[:12], {"name": name, "source": proj["source"], "stage": "edit", "version": proj.get("version") or "",
+                                                      "pieces": [{k: p[k] for k in keep if k in p} for p in proj.get("pieces") or []], "settings": {}})
+        st.edit_project(proj["id"], parent=new["id"])
+        return {"id": new["id"], "name": new["name"], "restored": False, "made": True}
 
     def _new_clipset(self, data: Dict[str, Any]) -> Dict[str, Any]:
         src_id = str(data.get("source") or "")
@@ -2963,7 +3039,7 @@ class Handler(BaseHTTPRequestHandler):
         from .. import automation
         from ..analysis import story
         how = str(data.get("how") or "")
-        if how not in story.IMPROVE:
+        if how not in story.IMPROVE and how != "pauses":
             raise EditForgeError("Unknown way to improve.", "")
         sel = data.get("sel") if isinstance(data.get("sel"), list) else []
         spans = []
@@ -2989,12 +3065,34 @@ class Handler(BaseHTTPRequestHandler):
                 seconds = max(1.0, min(600.0, float(data.get("seconds"))))
             except (TypeError, ValueError):
                 raise EditForgeError("How many seconds should it be?", "")
+        if how == "pauses":
+            return self._micro_pauses(str(data.get("input") or ""), spans, a0, b0)
         r = automation.read_range(self.state, str(data.get("input") or ""), a0, b0)
         kept = [(a, b) for a, b, off in spans if not off]
         removed = [(a, b) for a, b, off in spans if off]
         k, rem, msg = story.improve(r, kept, removed, how, (max(0.0, lo), hi), seconds)
         pieces = story.to_pieces(k, rem, r.cuts)
         return {"pieces": pieces, "note": msg, "before": round(sum(b - a for a, b in kept), 2), "after": round(story.total(k), 2)}
+
+    def _micro_pauses(self, file_id: str, spans: List[Any], a0: float, b0: float) -> Dict[str, Any]:
+        """Remove micro pauses: only the sound is listened to (the voices alone when they were separated)."""
+        from .. import automation
+        from ..analysis import method, story
+        c = automation.hear_range(self.state, file_id, a0, b0)
+        kept = [(a, b) for a, b, off in spans if not off]
+        out, gone, note = [], [], {"pauses": 0, "fillers": 0}
+        for a, b in kept:                                   # section by section: the order you put them in stays
+            parts, n = method.no_pauses(c, a, b)
+            out += [{"start": round(x, 4), "end": round(y, 4), "off": False} for x, y in parts]
+            gone += story.sub([(a, b)], parts)
+            for k in note:
+                note[k] += n[k]
+        before, after = sum(b - a for a, b in kept), sum(p["end"] - p["start"] for p in out)
+        if before - after < 0.05:
+            raise EditForgeError("No micro pauses were found here." if c.says else "Nobody talks here that the app could hear.", "Choose sections where someone talks.")
+        out += [{"start": a, "end": b, "off": True} for a, b, off in spans if off]
+        msg = f"{note['pauses']} micro pause{'s' if note['pauses'] != 1 else ''}" + (f" and {note['fillers']} um/uh or repeated word{'s' if note['fillers'] != 1 else ''}" if note["fillers"] else "") + " taken out."
+        return {"pieces": out, "note": msg, "before": round(before, 2), "after": round(after, 2)}
 
     def _sentences(self, data: Dict[str, Any]) -> Dict[str, Any]:
         """Finish the sentences: for each section (source start, end), where talking that goes on at its end stops (and,

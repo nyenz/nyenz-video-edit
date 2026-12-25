@@ -1,4 +1,4 @@
-"""The director (the whole edit at once), scenes by what they show, the camera operator, and the small rules around them."""
+"""Scenes by what they show, the camera operator, and the small rules around them."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import pytest
 np = pytest.importorskip("numpy")
 
 from editforge import automation as A
-from editforge.analysis import camera, director as D, meaning, speaker, story as S, words as W
+from editforge.analysis import camera, meaning, speaker, story as S, words as W
 
 
 def reading(length=120.0, shot=5.0, units=(), strong=(), scene_of=None):
@@ -25,56 +25,9 @@ def reading(length=120.0, shot=5.0, units=(), strong=(), scene_of=None):
     return r
 
 
-def test_the_edit_fits_the_length_and_takes_the_strong_shots():
-    r = reading(strong={3, 4, 10, 11, 20})
-    k, info = D.direct(r, [(0, 120)], [], 30, 40, (30, 40))
-    assert 29.5 <= S.total(k) <= 40.5
-    assert S.covered(k, (15, 25)) > 8 and S.covered(k, (50, 60)) > 8 and S.covered(k, (100, 105)) > 4
-    assert info["score"] > 0
-
-
-def test_no_line_is_ever_cut_and_a_must_is_always_in():
-    units = [("sentence", 12.3, 16.8, 0.9), ("sentence", 41.2, 47.9, 0.8), ("exchange", 80.4, 88.6, 1.0), ("beat", 61.0, 62.6, 0.7)]
-    r = reading(units=units)
-    k, _ = D.direct(r, [(a, a + 2) for a in range(0, 120, 4)], [], 25, 45, (25, 45), protect=[(100, 103)])
-    for _kind, a, b, _w in units:
-        got = S.covered(k, (a, b))
-        assert got < 0.05 or got > (b - a) - 0.05, (a, b, got)
-    assert S.covered(k, (100, 103)) > 2.95
-
-
-def test_a_skipped_scene_never_comes_back():
-    r = reading(strong={5, 6})
-    k, _ = D.direct(r, [(0, 120)], [], 30, 50, (30, 50), banned=[(25, 35)])
-    assert S.covered(k, (25, 35)) < 0.01
-
-
-def test_the_second_version_is_another_video():
-    r = reading(length=200, strong={2, 9, 17, 25, 33})
-    one, _ = D.direct(r, [(0, 200)], [], 40, 50, (40, 50))
-    two, _ = D.direct(r, [(0, 200)], [], 40, 50, (40, 50), avoid=one)
-    same, _ = D.direct(r, [(0, 200)], [], 40, 50, (40, 50))
-    assert S.total(S.inter(one, same)) == pytest.approx(S.total(same))              # without being told, it makes the same one again
-    assert S.total(S.inter(one, two)) <= 0.5 * S.total(two) + 0.01                  # the five strong shots (25 s) may be in both
-
-
 def test_no_stutter_inside_a_shot():
     r = reading(length=60, shot=20)
-    k = S.fill_glitches(r, [(0, 5), (5.3, 9), (12, 15)])
-    assert k == [(0, 9), (12, 15)]
-    j_bad = D.judge(r, [(0, 5), (5.3, 9), (9.4, 15), (22, 30)], 20, 30, (20, 30))
-    j_good = D.judge(r, [(0, 15), (22, 30)], 20, 30, (20, 30))
-    assert j_good["parts"]["pace"] > j_bad["parts"]["pace"]
-
-
-def test_a_cut_moves_to_a_quiet_moment_but_never_into_words():
-    r = reading(length=40, shot=20, units=[("sentence", 14.0, 17.0, 0.8)])
-    fine = [-20.0] * 800
-    for i in range(int(8.1 / S.FINE), int(8.2 / S.FINE)):
-        fine[i] = -60.0
-    k, n = D.time_cuts(r, [(2.0, 8.0), (13.0, 17.0)], fine, 40)
-    assert 8.05 <= k[0][1] <= 8.25 and n["quiet"] >= 1
-    assert S.covered(k, (14.05, 16.95)) > 2.89
+    assert S.fill_glitches(r, [(0, 5), (5.3, 9), (12, 15)]) == [(0, 9), (12, 15)]
 
 
 def test_a_talk_that_cuts_back_and_forth_is_one_scene():
@@ -135,7 +88,30 @@ def test_a_very_short_look_keeps_the_window_where_it_was():
     assert max(c for _t, c in path) < 0.3
 
 
+def test_an_edit_with_small_cuts_is_one_scene_for_the_camera():
+    pieces = [{"start": a, "end": b} for a, b in [(0, 1.5), (1.6, 3), (4, 5), (5.1, 6), (20, 21)]]
+    groups = camera.joined(pieces, [3.5])                       # the movie changes shot at 3.5
+    assert groups == [[0, 1], [2, 3], [4]]
+    path, _ = camera.plan(0, 3, 0.3, None, [(0, 0.2), (3, 0.7)])
+    one, two = camera.part(path, 0, 1.5), camera.part(path, 1.6, 3)
+    assert one[0][0] == 0 and one[-1][0] == 1.5 and two[0][0] == 1.6 and two[-1][0] == 3
+    assert 0 <= two[0][1] - one[-1][1] < 0.03                   # it goes on where it was (0.1 s later), it does not start again
+
+
+def test_a_jump_to_another_face_is_never_a_flash():
+    path = [(0, 0.2), (2, 0.2), (2.002, 0.8), (5, 0.8)]
+    assert {c for _t, c in camera.part(path, 1.8, 4)} == {0.8} and {c for _t, c in camera.part(path, 0.5, 2.2)} == {0.2}
+    assert len({c for _t, c in camera.part(path, 1, 3)}) == 2
+
+
 # ------------------------------------------------------------------ words
+def test_captions_go_on_over_small_cuts_and_lose_only_what_is_gone():
+    ln = W.Line(0, 3, "one two three", [("one", 0, 0.9), ("two", 1, 1.9), ("three", 2, 3)])
+    assert W.still_said([ln], [(0, 0.95), (1.0, 1.95), (2.0, 3.0)])[0].text == "one two three"
+    assert W.still_said([ln], [(0, 0.95), (2.0, 3.0)])[0].text == "one three"
+    assert W.still_said([ln], [(5, 6)]) == [] and W.still_said([W.Line(0, 2, "no times")], [(0, 0.9), (1, 2)])
+
+
 def test_captions_are_short_and_keep_the_words_own_times():
     ws = [W.Line(0, 0, "")] and [type("w", (), dict(text=t, start=i * 0.4, end=i * 0.4 + 0.3))() for i, t in enumerate("We should have about ten minutes, so follow me now.".split())]
     line = W.from_words(ws)[0]

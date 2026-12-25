@@ -2199,7 +2199,7 @@ async function improveSel(how) {
     seconds = +go;
     if (!(seconds > 0)) return;
   }
-  const names = { sense: "Making it make sense", words: "Finishing the words", smooth: "Smoothing", tighten: "Tightening", breathe: "Letting it breathe", fit: "Fitting" };
+  const names = { pauses: "Taking the micro pauses out", sense: "Making it make sense", words: "Finishing the words", smooth: "Smoothing", tighten: "Tightening", breathe: "Letting it breathe", fit: "Fitting" };
   toast(names[how] + "… (looking at " + Math.round(hi - lo) + " s)");
   let r;
   try {
@@ -2215,6 +2215,84 @@ async function improveSel(how) {
     S.sel = new Set(fresh.filter((q) => !q.off)); S.anchor = fresh.find((q) => !q.off) || null;
   });
   if (ok) toast(r.note + " (" + r.before.toFixed(1) + " s → " + r.after.toFixed(1) + " s) Ctrl+Z undoes it.");
+}
+
+// ---- Cut in a pattern: keep a little, cut a little, again and again (your numbers stay until you change them)
+const Pattern = { keep: 0.5, cut: 3, unit: "frames", loaded: false };
+const patternCut = () => (Pattern.unit === "frames" ? Pattern.cut / Math.max(1, S.info.fps_float || 25) : Pattern.cut);
+function patternText() {
+  const n = (x) => String(+(+x).toFixed(2));
+  return "keep " + n(Pattern.keep) + " s, cut " + n(Pattern.cut) + (Pattern.unit === "frames" ? " frame" + (+Pattern.cut === 1 ? "" : "s") : " s");
+}
+async function loadPattern() { try { Object.assign(Pattern, (await api("/api/cut-pattern")).pattern, { loaded: true }); } catch (e) { /* the usual one */ } }
+/** One section cut by the pattern: [{start, end, off}] in the order they play. Its last bit is never a flash. */
+function patternParts(p, keep, cut) {
+  const sp = p.speed || 1, len = (p.end - p.start) / sp, out = [], least = Math.min(0.2, keep / 2);
+  let t = 0;
+  while (t < len - 1e-6) {
+    let a = Math.min(len, t + keep), b = Math.min(len, a + cut);
+    if (len - b < least) { a = len; b = len; }                    // what would be left is too short to see: it stays joined
+    out.push([t, a, false]); if (b > a + 1e-6) out.push([a, b, true]);
+    t = b;
+  }
+  return out.map(([x, y, off]) => (p.reverse ? { start: p.end - y * sp, end: p.end - x * sp, off } : { start: p.start + x * sp, end: p.start + y * sp, off }));
+}
+function cutPattern() {
+  if (locked()) { lockedNote(); return; }
+  const frame = 1 / Math.max(1, S.info.fps_float || 25), keep = Math.max(2 * frame, +Pattern.keep), cut = Math.max(frame, patternCut());
+  const todo = new Set((selList().length ? selList() : kept()).filter((p) => !p.off));
+  let n = 0, gone = 0;
+  const out = [], fresh = new Set();
+  for (const p of S.proj.pieces) {
+    const parts = todo.has(p) ? patternParts(p, keep, cut) : [];
+    if (parts.length < 2) { out.push(p); if (todo.has(p)) fresh.add(p); continue; }
+    for (const q of parts) {
+      const x = fixPiece(Object.assign(clone(p), { start: +q.start.toFixed(4), end: +q.end.toFixed(4), off: q.off }));
+      out.push(x);
+      if (q.off) { n++; gone += (q.end - q.start) / (p.speed || 1); } else fresh.add(x);
+    }
+  }
+  if (!n) { toast("These sections are shorter than the pattern (" + patternText() + "), so there is nothing to cut.", true); return; }
+  if (out.length > 5000) { toast("That would make too many small pieces. Choose fewer sections, or keep more each time.", true); return; }
+  if (!change(() => { S.proj.pieces = out; S.sel = fresh; S.anchor = null; markHand(); })) return;
+  toast(n + " small cut" + (n > 1 ? "s" : "") + " made: " + gone.toFixed(1) + " s out. Ctrl + Z brings it back.");
+}
+async function patternDialog() {
+  if (!Pattern.loaded) await loadPattern();
+  const d = { keep: Pattern.keep, cut: Pattern.cut, unit: Pattern.unit };
+  const num = (v, min, max, step, on) => { const i = el("input", { class: "input num", type: "number", min: String(min), max: String(max), step: String(step), value: String(v) }); i.addEventListener("input", () => { on(+i.value); paint(); }); return i; };
+  const keepIn = num(d.keep, 0.1, 60, 0.1, (v) => { d.keep = v; }), cutIn = num(d.cut, 0.02, 60, 1, (v) => { d.cut = v; });
+  const view = el("div", { class: "pat-view", "aria-hidden": "true" }), line = el("p", { class: "hint" });
+  const paint = () => {
+    const c = d.unit === "frames" ? d.cut / Math.max(1, S.info.fps_float || 25) : d.cut, ok = d.keep > 0 && c > 0;
+    view.replaceChildren(); cutIn.step = d.unit === "frames" ? "1" : "0.05";
+    if (!ok) { line.textContent = "Both numbers must be more than 0."; return; }
+    for (let k = 0; k < 6; k++) { const a = el("i", { class: "on" }), b = el("i", { class: "out" }); a.style.flexGrow = String(d.keep); b.style.flexGrow = String(c); view.append(a, b); }
+    line.textContent = "Every 10 s becomes " + (10 * d.keep / (d.keep + c)).toFixed(1) + " s. Best for action. Where people talk it cuts words: use Remove micro pauses there.";
+  };
+  paint();
+  const n = selList().length;
+  const go = await dialogBox("Cut in a pattern", [
+    el("div", { class: "field" }, el("span", { text: "Keep (seconds)" }), keepIn),
+    el("div", { class: "field" }, el("span", { text: "Then cut" }), el("div", { class: "row" }, cutIn, segmented([["frames", "Frames"], ["s", "Seconds"]], d.unit, (u) => {
+      const f = Math.max(1, S.info.fps_float || 25); if (u !== d.unit) { d.cut = u === "s" ? +(d.cut / f).toFixed(2) : Math.max(1, Math.round(d.cut * f)); cutIn.value = String(d.cut); } d.unit = u; paint();
+    }))),
+    view, line, el("p", { class: "hint", text: "These numbers stay until you change them." })],
+  [["Cancel", null, "ghost"], ["Only save the numbers", () => "save", ""], ["Cut " + (n ? n + " section" + (n > 1 ? "s" : "") : "all sections"), () => "cut", "primary"]]);
+  if (!go) return;
+  if (!(d.keep > 0 && d.cut > 0)) { toast("Both numbers must be more than 0.", true); return; }
+  Object.assign(Pattern, d);
+  try { Object.assign(Pattern, (await api("/api/cut-pattern", { method: "POST", json: d })).pattern); } catch (e) { toast("The numbers could not be saved: " + errText(e), true); }
+  if (go === "cut") cutPattern(); else toast("Saved: " + patternText() + ".");
+}
+/** The menu lines for small cuts: used on sections and on scenes, in Edit, Final and Studio. */
+function smallCutItems(lk, why) {
+  const n = selList().length, many = n > 1 ? " in " + n + " sections" : "";
+  return [
+    ["Cut in a pattern", "pattern", null, { off: lk, why, sub: [
+      ["Cut now: " + patternText(), "scissors", cutPattern],
+      ["Change the pattern…", "sliders", patternDialog]] }],
+    ["Remove micro pauses" + many, "mic", () => improveSel("pauses"), { off: lk || !S.info.has_audio, why: lk ? why : "This video has no sound.", tip: "The tiny silences between words, and every um and uh. Every other word stays." }]];
 }
 
 async function finishSentences(ps) {
@@ -2782,6 +2860,7 @@ function timelineMenu(e) {
       ["Split the scene here", "split", () => { seek(t); splitAtPlayhead(); }, { key: "S", off: lk, why }],
       ["Cut on the exact picture change near here", "scissors", () => cutExact(t), { off: lk, why }],
       ["Find more scene changes in this scene", "search", () => findCutsIn(p), { off: lk, why }],
+      ...smallCutItems(lk, why),
       [n > 1 ? "Duplicate " + n + " scenes" : "Duplicate this scene", "copy", duplicateSelected, { key: "Ctrl+D", off: lk, why }],
       ["Select all", "grid", () => { S.sel = new Set(kept()); refreshAll({ keepVideo: true }); }, { key: "Ctrl+A" }],
       ["Choose sections instead", "list", () => { S.choose = "sections"; S.sel = new Set([p]); refreshAll({ keepVideo: true }); }],
@@ -2798,13 +2877,14 @@ function timelineMenu(e) {
       ["Cut on the exact picture change near here", "scissors", () => cutExact(t), { off: lk, why }],
       ["Find scene changes in this section", "search", () => findCutsIn(p), { off: lk, why }],
       [n > 1 && S.sel.has(p) ? "Finish the sentences in " + n + " sections" : "Finish the sentence here", "mic", () => finishSentences(n > 1 && S.sel.has(p) ? selList() : [p]), { off: lk || !S.info.has_audio, why: lk ? why : "This video has no sound." }],
+      ...smallCutItems(lk, why),
       ["Improve" + (n > 1 && S.sel.has(p) ? " " + n + " sections" : ""), "sparkles", null, { off: lk, why, sub: [
-        ["Make it make sense", "sparkles", () => improveSel("sense"), { title: "Whole sentences and answers, hits with their run-up, no dead shots, no flashes" }],
+        ["Make it make sense", "sparkles", () => improveSel("sense"), { tip: "Whole sentences and answers, hits with their run-up, no dead shots, no flashes" }],
         ["Finish the words", "mic", () => improveSel("words"), { off: !S.info.has_audio, why: "This video has no sound." }],
-        ["Smooth it", "scissors", () => improveSel("smooth"), { title: "Cuts on the shot changes, no flashes, no glitches" }],
-        ["Tighten", "cuta", () => improveSel("tighten"), { title: "Pauses and dead time out; every word stays" }],
-        ["Let it breathe", "cutb", () => improveSel("breathe"), { title: "Give reactions a moment more" }],
-        ["Fit to…", "clock", () => improveSel("fit"), { title: "Make it this many seconds, with whole pieces only" }]] }],
+        ["Smooth it", "scissors", () => improveSel("smooth"), { tip: "Cuts on the shot changes, no flashes, no glitches" }],
+        ["Tighten", "cuta", () => improveSel("tighten"), { tip: "Pauses and dead time out; every word stays" }],
+        ["Let it breathe", "cutb", () => improveSel("breathe"), { tip: "Give reactions a moment more" }],
+        ["Fit to…", "clock", () => improveSel("fit"), { tip: "Make it this many seconds, with whole pieces only" }]] }],
       S.mode === "final" && S.info.has_video ? ["Track something here…", "target", () => startTrack(p), { off: trackLocked("video") }] : null,
       S.mode === "final" && p.place && p.place.track ? ["Tracking off for this section", "x", () => stopTrack(S.sel.has(p) && S.sel.size > 1 ? selList() : [p])] : null,
       S.mode === "final" && p.place && p.place.notrack ? ["Track here again", "target", () => resumeTrack(S.sel.has(p) && S.sel.size > 1 ? selList() : [p]), { off: trackLocked("video") }] : null,
@@ -3875,12 +3955,12 @@ function projItem(p, cur) {
 async function openProject() {
   let r;
   try { r = await api("/api/projects/" + S.id); }
-  catch (e) { location.replace("/?msg=" + encodeURIComponent(errText(e))); return; }
+  catch (e) { Trail.drop(); location.replace("/?msg=" + encodeURIComponent(errText(e))); return; }
   S.proj = r.project; S.info = r.info;
   loadHistory();
   const stage = S.proj.stage === "final" || S.proj.stage === "studio" ? S.proj.stage : "edit";
   const here = S.studio ? "studio" : S.mode;
-  if (stage !== here) { location.replace("/" + stage + "?p=" + S.id); return; }       // the project belongs to the other stage
+  if (stage !== here) { Trail.drop(); location.replace("/" + stage + "?p=" + S.id); return; }       // the project belongs to the other stage
   applyStage();
   S.proj.pieces.forEach(fixPiece); if (!Array.isArray(S.proj.texts)) S.proj.texts = [];
   if (!Array.isArray(S.proj.steps)) S.proj.steps = [];
@@ -3919,6 +3999,15 @@ async function openProject() {
   api("/api/recipes").then((x) => { S.recipes = x.recipes; renderRecipes(); }).catch(() => {});
   api("/api/projects").then(({ projects }) => { const pl = $("projList"); for (const p of projects.filter((q) => q.id !== S.id && !q.trashed && !q.missing && (q.stage || "edit") === S.mode).slice(0, 30)) pl.append(projItem(p)); if (!pl.children.length) pl.append(el("p", { class: "hint", text: "No other projects." })); }).catch(() => {});
   if (S.mode === "edit") renderVersionList(); else openPanel("sound");
+  const was = Trail.was;                                         // back from another page: the same moment, zoom and panel
+  if (was) setTimeout(() => {
+    if (was.panel && document.querySelector('.ftabs button[data-panel="' + was.panel + '"]')) openPanel(was.panel);
+    if (was.pps) zoomTo(was.pps, was.t || 0);
+    if (was.t) seek(Math.min(was.t, finalTotal()));
+    if (was.tl && $("tlScroll")) $("tlScroll").scrollLeft = was.tl;
+  }, 60);
+  Trail.place = () => ({ t: +(S.t || 0).toFixed(3), pps: S.pps, panel: S.panel || "", tl: $("tlScroll") ? $("tlScroll").scrollLeft : 0 });
+  takeCutsFromOther();
   loadPeaks(); loadCuts();
   if (S.mode === "edit") { try { const r = await api("/api/projects/" + S.id + "/task"); followTask(r.task); } catch (e) { /* only a help */ } }
   renderSteps();
@@ -4083,9 +4172,59 @@ async function sendToFinal() {
   if (!kept().length) { toast("The timeline is empty: put a section back first.", true); return; }
   try {
     await saved();
-    const r = await api("/api/projects/" + S.id + "/to-final", { method: "POST", json: {} });
+    let r = await api("/api/projects/" + S.id + "/to-final", { method: "POST", json: {} });
+    if (r.existing && r.differs) {
+      const pick = await dialogBox("This video has a Final already", [el("p", { class: "msg", text: "The cuts here are different from the ones in that Final." }),
+        el("p", { class: "hint", text: "With the new cuts, its sound, picture and song settings stay. Ctrl + Z in Final brings the old cuts back." })],
+      [["Cancel", null, "ghost"], ["Open it as it is", "open", ""], ["Make another Final", "new", ""], ["Use the new cuts in it", "cuts", "primary"]]);
+      if (!pick) return;
+      if (pick === "new") r = await api("/api/projects/" + S.id + "/to-final", { method: "POST", json: { new: true } });
+      if (pick === "cuts") carryCuts(r.project.id, S.id);
+    }
     toast(r.existing ? "'" + r.project.name + "' is already in Final. Opening it…" : "Sent '" + r.project.name + "' to Final. Opening it…");
     setTimeout(() => { location.href = "/final?p=" + r.project.id; }, 500);
+  } catch (e) { toast(errText(e), true); }
+}
+/** Final: take the video back to Edit. The Final itself stays as it is. */
+async function backToEdit() {
+  try {
+    await saved();
+    const look = await api("/api/projects/" + S.id + "/back-to-edit", { method: "POST", json: { look: true } });
+    let cuts = "edit";
+    if (look.found && look.differs) {
+      const pick = await dialogBox("Take it back to Edit", [el("p", { class: "msg", text: "The cuts in this Final are not the same as in Edit (you changed them here, or they were moved onto the beat). Which ones do you want in Edit?" }),
+        el("p", { class: "hint", text: "This Final stays as it is. In Edit, Ctrl + Z brings the other cuts back." })],
+      [["Cancel", null, "ghost"], ["As it was in Edit", "edit", ""], ["The cuts from here", "final", "primary"]]);
+      if (!pick) return;
+      cuts = pick;
+    }
+    const r = await api("/api/projects/" + S.id + "/back-to-edit", { method: "POST", json: { cuts } });
+    toast(r.restored ? "Its Edit version was in the trash: restored. Opening it…" : r.made ? "Its Edit version was gone, so a new one was made from this Final. Opening it…" : "Opening '" + r.name + "' in Edit…");
+    if (cuts === "final" && !r.made) carryCuts(r.id, S.id);
+    setTimeout(() => { location.href = "/edit?p=" + r.id; }, 350);
+  } catch (e) { toast(errText(e), true); }
+}
+const carryCuts = (to, from) => { try { sessionStorage.setItem("ef.cutsfrom", JSON.stringify({ to, from })); } catch (e) { /* off */ } };
+/** Opened with the cuts of its other stage (Back to Edit, or Send to Final again): they are put in as one change, so
+ *  Ctrl + Z undoes it. Every new section keeps the look and sound of the old section it covers most. */
+async function takeCutsFromOther() {
+  let x = null; try { x = JSON.parse(sessionStorage.getItem("ef.cutsfrom") || "null"); } catch (e) { return; }
+  if (!x || x.to !== S.id) return;
+  try { sessionStorage.removeItem("ef.cutsfrom"); } catch (e) { /* off */ }
+  try {
+    const f = (await api("/api/projects/" + x.from)).project, old = S.proj.pieces.filter((p) => !p.off), off = S.proj.pieces.filter((p) => p.off);
+    let fresh = 0;
+    const on = f.pieces.filter((p) => !p.off).map((p) => {
+      let best = null, most = 0;
+      for (const q of old) { const o = Math.min(p.end, q.end) - Math.max(p.start, q.start); if (o > most) { most = o; best = q; } }
+      if (!best) fresh++;
+      const base = best ? clone(best) : {}; delete base.unit;
+      return fixPiece(Object.assign(base, { start: p.start, end: p.end, off: false, speed: p.speed, reverse: p.reverse }));
+    });
+    if (!on.length) return;
+    change(() => { S.proj.pieces = on.concat(off); S.sel.clear(); markHand(); });
+    toast("The cuts from " + (S.mode === "final" ? "Edit" : "Final") + " are in. Ctrl + Z brings back the ones from before."
+      + (S.mode === "final" && fresh ? " " + fresh + " new section" + (fresh > 1 ? "s have" : " has") + " no tracking yet: track every section again." : ""));
   } catch (e) { toast(errText(e), true); }
 }
 /** Show only the tools of this page's stage. */
@@ -4433,11 +4572,12 @@ function wire() {
 }
 
 (async function init() {
-  topBar(S.studio ? "/studio" : "/" + S.mode, [el("div", { class: "lenpill", title: "Length of the video" }, icon("clock", "s"), el("span", { text: "Video" }), el("b", { id: "topLen", text: "0:00.0" })),
+  loadPattern();
+  topBar(S.studio ? "/studio" : "/" + S.mode, [S.mode === "final" && !S.studio ? Object.assign(btn("Back to Edit", { icon: "layers", cls: "ghost", title: "Take this video back to Edit to change its cuts. This Final stays as it is.", onclick: () => backToEdit() }), { id: "backEditBtn" }) : null, el("div", { class: "lenpill", title: "Length of the video" }, icon("clock", "s"), el("span", { text: "Video" }), el("b", { id: "topLen", text: "0:00.0" })),
     Object.assign(btn("Preview", { icon: "eye", title: "See the finished video before it is made: full window, with the frame, words and music (P)", onclick: () => startPreview() }), { id: "previewBtn" }),
     S.mode === "final" ? btn("Export", { icon: "export", cls: "primary", onclick: () => exportDialog() }) : null].filter(Boolean));
   paintIcons(); enhanceAll();
-  if (!S.id) { location.replace("/?phase=" + (S.studio ? "studio" : S.mode)); return; }
+  if (!S.id) { Trail.drop(); location.replace("/?phase=" + (S.studio ? "studio" : S.mode)); return; }
   wire(); await openProject();
   if (S.proj && S.studio) Studio.wire();
 })();

@@ -361,6 +361,27 @@ def range_path(samples: Dict[float, List[Box]], a: float, b: float, cuts: Sequen
     return sorted(set(path))
 
 
+def joined_paths(samples: Dict[float, List[Box]], ranges: Sequence[Tuple[float, float]], cuts: Sequence[float], whos: Sequence[str], feel: str,
+                 room: bool, near: Optional[Sequence[Optional[float]]] = None) -> List[List[Tuple[float, float]]]:
+    """One path for every range. Ranges of the same shot (an edit with small cuts in it) get their parts of ONE path, so the
+    frame does not start again at a micro cut; a range you placed by hand (``near``) looks for its own subject there."""
+    from . import camera
+    hint = lambda i: near[i] if near and i < len(near) else None
+    out: List[List[Tuple[float, float]]] = [[] for _ in ranges]
+    known = list(cuts) or None
+    pieces = [{"start": a, "end": b} for a, b in ranges]
+    groups = camera.joined(pieces, known) if known else [[i] for i in range(len(ranges))]     # no scene list: nothing says two pieces are one shot
+    for g in groups:
+        if len(g) == 1 or len({(hint(i), whos[i]) for i in g}) > 1:
+            for i in g:
+                out[i] = range_path(samples, *ranges[i], cuts, whos[i], feel, room, hint(i))
+            continue
+        path = range_path(samples, ranges[g[0]][0], ranges[g[-1]][1], cuts, whos[g[0]], feel, room, hint(g[0]))
+        for i in g:
+            out[i] = camera.part(path, *ranges[i])
+    return out
+
+
 def fill_subject_paths(segs: Sequence[Any], planner: Any) -> None:
     """Planner hook: every segment of a following tall or square shape gets the path of the most visible subject of its
     own shot (each cut looks for its own subject). Falls back to the faces (or the middle) when the model is missing."""
@@ -383,9 +404,8 @@ def fill_subject_paths(segs: Sequence[Any], planner: Any) -> None:
         return
     cuts = _scene_cuts(home_dir() / "scenes", file_fingerprint(planner.media.path))
     found = 0
-    for s, (a, b) in zip(segs, ranges):
-        who = "faces" if s.reframe.mode == "subject:faces" else opts.get("who", "auto")
-        path = range_path(samples, a, b, cuts, who, opts.get("feel", "steady"), bool(opts.get("room")))
+    whos = ["faces" if s.reframe.mode == "subject:faces" else opts.get("who", "auto") for s in segs]
+    for s, path in zip(segs, joined_paths(samples, ranges, cuts, whos, opts.get("feel", "steady"), bool(opts.get("room")))):
         if path:
             found += 1
             s.reframe = ReframeSpec(s.reframe.aspect, "subject", s.reframe.smooth, path)

@@ -583,6 +583,7 @@ async function storagePanel() {
     onclick: (e) => { e.preventDefault(); H.phase = "studio"; H.trash = false; try { localStorage.setItem("ef.home.phase", "studio"); } catch (er) { /* off */ } render(); } },
     icon("sparkles"), el("span", { text: "Studio" })));
   $("homeTop").append(el("span", { class: "grow" }), Update.pill(), activityButton(), exportsButton());
+  Trail.enter();
   Exports.start(); Activity.start();
   Exports.onFiles = () => loadAll();
   paintIcons();
@@ -619,16 +620,24 @@ async function storagePanel() {
   if (ph === "made") { H.phase = "clips"; H.sub = "made"; } else if (PHASES.some((p) => p[0] === ph)) H.phase = ph;
   if (msg) toast(msg, true);
   if (msg || ph) history.replaceState(null, "", "/");
+  const was = !ph && !msg ? Trail.was : null;                  // back from a project: the same tab, search and place
+  if (was) {
+    if (PHASES.some((p) => p[0] === was.phase)) H.phase = was.phase;
+    if (was.sub) H.sub = was.sub; H.trash = !!was.trash; if (was.lib) H.lib = was.lib;
+    if (was.q) { H.q = was.q; $("search").value = was.q; }
+    Object.assign(AUTO_UI.tab, was.tab || {}); Object.assign(AUTO_UI.open, was.open || {});
+  }
+  Trail.place = () => ({ phase: H.phase, sub: H.sub, trash: H.trash, lib: H.lib, q: H.q, tab: AUTO_UI.tab, open: AUTO_UI.open, y: Math.round($("projScroll").scrollTop) });
   render();
-  loadAll();
+  loadAll().then(() => { if (was && was.y) requestAnimationFrame(() => { $("projScroll").scrollTop = was.y; }); });
 })();
 
 // ------------------------------------------------------------------ Automation: shorts out of a movie, Clips and Edit done by the app
-const AUTO_RANGES = [["60-80", "1:00–1:20"], ["80-100", "1:20–1:40"], ["90-110", "1:30–1:50"], ["100-120", "1:40–2:00"], ["120-140", "2:00–2:20"]];
+const AUTO_RANGES = [["60-80", "1:00–1:20"], ["80-100", "1:20–1:40"], ["90-100", "1:30–1:40"], ["100-120", "1:40–2:00"], ["120-140", "2:00–2:20"]];
 function autoSaved() {
-  const o = { shorts: "3", range: "90-110", versions: "both", ask: "unsure", split: "on" };
+  const o = { shorts: "3", range: "90-100", versions: "both", ask: "unsure", split: "on" };
   try { Object.assign(o, JSON.parse(localStorage.getItem("ef.auto") || "{}")); } catch (e) { /* off */ }
-  if (!AUTO_RANGES.some((r) => r[0] === o.range)) o.range = "90-110";
+  if (!AUTO_RANGES.some((r) => r[0] === o.range)) o.range = "90-100";
   if (!["unsure", "always", "never"].includes(o.ask)) o.ask = "unsure";
   return o;
 }
@@ -653,7 +662,7 @@ async function autoSettings(mode, line) {
     el("p", { class: "hint", text: line }),
     el("div", { class: "field" }, el("span", { text: "Movie name" }), name),
     mode === "movie" ? el("div", { class: "field" }, el("span", { text: "How many shorts" }), segmented(["1", "2", "3", "4", "5", "6", "8", "10"].map((v) => [v, v]), o.shorts, (v) => { o.shorts = v; })) : null,
-    el("div", { class: "field" }, el("span", { text: "Length of each (1:30–1:50 is the best for Shorts)" }), segmented(AUTO_RANGES, o.range, (v) => { o.range = v; })),
+    el("div", { class: "field" }, el("span", { text: "Length of each (1:30–1:40 is the best for Shorts)" }), segmented(AUTO_RANGES, o.range, (v) => { o.range = v; })),
     el("div", { class: "field" }, el("span", { text: "Versions" }), segmented([["both", "Odd and Even"], ["odd", "Odd only"]], o.versions, (v) => { o.versions = v; })),
     el("div", { class: "field" }, el("span", { text: "Ask me about scenes" }), segmented([["unsure", "When not sure"], ["always", "Always"], ["never", "Never"]], o.ask, (v) => { o.ask = v; })),
     el("div", { class: "field" }, el("span", { text: "Separate the voices first (hears the words better; the slowest step)" }), segmented([["on", "Yes, best result"], ["off", "No, quicker"]], o.split, (v) => { o.split = v; })),
@@ -793,7 +802,27 @@ function autoCompared(r) {
   }
   return box;
 }
+/** Play one scene right under its row (a small copy is made of it, so every kind of video plays). One at a time. */
+async function playScene(button, x) {
+  const row = button.closest(".auto-rev"), open = row.nextElementSibling && row.nextElementSibling.classList.contains("auto-rev-play");
+  for (const n of document.querySelectorAll(".auto-rev-play")) { const v = n.querySelector("video"); if (v) v.pause(); n.remove(); }
+  for (const n of document.querySelectorAll(".thumb-play.on")) { n.classList.remove("on"); n.lastChild.replaceWith(icon("play")); }
+  if (open) return;
+  button.classList.add("on"); button.lastChild.replaceWith(icon("x"));
+  const box = el("div", { class: "auto-rev-play" }, el("div", { class: "prog going" }, el("i")), el("p", { class: "note", text: "Getting the scene ready…" }));
+  row.after(box);
+  try {
+    const r = await api("/api/auto/scene", { method: "POST", json: { file: x.file, start: x.start, end: x.end } });
+    if (!box.isConnected) return;
+    const p = miniPlayer(mediaUrl(r.file)), v = p.querySelector("video");
+    box.replaceChildren(p);
+    v.addEventListener("loadedmetadata", () => { const list = row.parentElement; if (list && list.scrollHeight > list.clientHeight) list.scrollTo({ top: row.offsetTop - list.offsetTop - 6, behavior: "smooth" }); }, { once: true });
+    if (r.cut) box.append(el("p", { class: "note", text: "The first " + Math.round(r.seconds) + " s of this scene." }));
+    const pr = v.play(); if (pr && pr.catch) pr.catch(() => {});
+  } catch (e) { box.replaceChildren(el("p", { class: "auto-err", text: errText(e) })); }
+}
 /** The scenes the app wants your word on: each with a picture, why, and Must keep / Keep / Skip. */
+const TOUCHED = {};                                        // run id -> the scenes you chose for yourself (the rest is the app's idea)
 const REVIEW = {};                                         // run id -> your picks so far (kept while the page redraws)
 function autoReview(r) {
   const rows = r.review.rows || [];
@@ -806,12 +835,13 @@ function autoReview(r) {
     for (const x of rows.filter((x) => all || !x.sure)) {
       const mid = (x.start + x.end) / 2;
       list.append(el("div", { class: "auto-rev" + (x.sure ? "" : " unsure") },
-        el("img", { class: "thumb", alt: "", loading: "lazy", src: thumbUrl(x.file, mid) }),
+        el("button", { type: "button", class: "thumb-play", title: "Play this scene", "aria-label": "Play this scene", onclick: (e) => playScene(e.currentTarget, x) },
+          el("img", { class: "thumb", alt: "", loading: "lazy", src: thumbUrl(x.file, mid) }), icon("play")),
         el("div", { class: "t" },
           el("b", { class: "num", text: (many ? "Short " + x.short + " · " : "") + mss(x.start) + "–" + mss(x.end) + (x.sure ? "" : " · not sure") }),
           el("small", { text: x.why }),
           x.lines && x.lines.length ? el("small", { class: "q", text: "“" + x.lines.join(" ") + "”" }) : null),
-        segmented([["must", "Must keep"], ["keep", "Keep"], ["skip", "Skip"]], picks[x.id], (v) => { picks[x.id] = v; })));
+        segmented([["must", "Must keep"], ["keep", "Keep"], ["skip", "Skip"]], picks[x.id], (v) => { picks[x.id] = v; (TOUCHED[r.id] || (TOUCHED[r.id] = {}))[x.id] = v; })));
     }
   };
   paint();
@@ -821,7 +851,7 @@ function autoReview(r) {
   } });
   const send = async (decide) => {
     H.reviewing = false;
-    try { await api("/api/auto/" + r.id + "/choose", { method: "POST", json: decide ? { decide: true } : { choices: picks } }); delete REVIEW[r.id]; toast(decide ? "The app decides. Going on." : "Thanks: going on with your choices."); await loadAll(); }
+    try { await api("/api/auto/" + r.id + "/choose", { method: "POST", json: decide ? { decide: true } : { choices: TOUCHED[r.id] || {} } }); delete REVIEW[r.id]; toast(decide ? "The app decides. Going on." : "Thanks: going on with your choices."); await loadAll(); }
     catch (e) { toast(errText(e), true); }
   };
   H.reviewing = true;
@@ -877,8 +907,8 @@ function autoCard(r) {
     for (const v of s.versions) {
       const n = (s.notes || {})[v.version] || {};
       const best = s.best && s.best === v.version;
-      const tip = (n.mark ? "Mark " + n.mark + " of 100. " : "") + (n.issues && n.issues.length ? "Check: " + n.issues.join("; ") + "." : "No line cut, no flash.");
-      row.append(btn(v.name.split(" - ").pop() + " · " + mss(v.length) + (n.mark ? " · " + n.mark : ""), { icon: "layers", cls: "sm" + (best ? " best" : ""), title: tip + (best ? " The stronger of the two." : "") + " Open it to check.", onclick: () => { location.href = "/edit?p=" + v.id; } }));
+      const tip = (n.longest ? "Longest piece " + n.longest.toFixed(1) + " s, " + Math.round((n.own || 0) * 100) + " % from its own sections. " : "") + (n.issues && n.issues.length ? "Look at: " + n.issues.join("; ") + "." : "All rules kept.");
+      row.append(btn(v.name.split(" - ").pop() + " · " + mss(v.length), { icon: "layers", cls: "sm" + (best ? " best" : ""), title: tip + (best ? " The stronger of the two." : "") + " Open it to check.", onclick: () => { location.href = "/edit?p=" + v.id; } }));
     }
     shorts.append(row);
   }

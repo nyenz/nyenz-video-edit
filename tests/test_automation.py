@@ -39,35 +39,6 @@ def test_the_best_parts_are_chosen_and_never_overlap():
     assert all(b <= 1200 * (1 - A.END_SKIP) + 8 for _, b, _ in picks)            # end credits are left out
 
 
-def test_make_sense_puts_back_talking_drops_quiet_and_fits_the_length():
-    j = judged(240, talk=[(0, 40)])                                              # talking first, then 80 s of nothing
-    odd, _even = P.odd_even([{"start": 0.0, "end": 120.0}])
-    thinned = P.thin_pieces(odd)
-    fixed, notes = A.make_sense(thinned, j, 120.0, target=20.0)
-    assert notes["back"] > 0                                                     # a 4th second inside the talking came back
-    kept = [p for p in fixed if not p["off"]]
-    assert all(p["start"] < 42 for p in kept)                                    # nothing of the quiet part is left
-    assert abs(P.step_length(fixed) - 20.0) <= 1.5
-    for a in kept:                                                               # no footage plays twice
-        for b in kept:
-            assert a is b or a["end"] <= b["start"] + 1e-6 or b["end"] <= a["start"] + 1e-6
-
-
-def test_make_sense_fills_a_short_version_with_the_best_removed_seconds():
-    j = judged(120, talk=[(0, 60)])
-    odd, _ = P.odd_even([{"start": 0.0, "end": 60.0}])
-    thinned = P.thin_pieces(odd)
-    fixed, notes = A.make_sense(thinned, j, 60.0, target=29.0)
-    assert P.step_length(fixed) >= 29.0 * 0.95
-
-
-def test_a_short_version_is_never_filled_with_dull_parts():
-    j = judged(240, talk=[(0, 30)])                                              # 30 s of talking, then quiet
-    odd, _ = P.odd_even([{"start": 0.0, "end": 120.0}])
-    fixed, _ = A.make_sense(P.thin_pieces(odd), j, 120.0, target=60.0)          # wants more than the talking gives
-    assert all(p["start"] < 32 for p in fixed if not p["off"])
-
-
 def test_a_save_blocked_for_a_moment_is_tried_again(tmp_path, monkeypatch):
     """Windows: saving a file that another thread is reading fails with 'Access is denied' for a moment."""
     import os
@@ -146,13 +117,6 @@ def test_overall_progress_and_time_left():
     f, eta = A.Runs.progress(d)
     assert abs(f - 0.75) < 1e-6 and 15 <= eta <= 25                 # 60 s for 75 %: about 20 s to go
     assert A.Runs.progress(dict(d, started=time.time() - 1))[1] is None     # too early to tell
-
-
-def test_a_range_keeps_anything_inside_it():
-    j = judged(240, talk=[(0, 120)])
-    odd, _ = P.odd_even([{"start": 0.0, "end": 120.0}])
-    fixed, notes = A.make_sense(P.thin_pieces(odd), j, 120.0, 60.0, 30.0)   # 30..60 s
-    assert 30.0 - 1 <= P.step_length(fixed) <= 60.0 + 0.01
 
 
 def test_a_light_copy_can_be_paused_from_activity(tmp_path):

@@ -121,6 +121,21 @@ def read_side(path: str) -> List[Line]:
     return [Line(round(a, 3), round(b, 3), clean(t)) for a, b, t in parse_cues(text) if clean(t)]
 
 
+def still_said(lines: Sequence["Line"], kept: Sequence[Tuple[float, float]]) -> List["Line"]:
+    """The lines an edit still says, with only the words that are in it (small cuts in a line's pauses do not matter)."""
+    def share(a: float, b: float) -> float:
+        return sum(max(0.0, min(b, y) - max(a, x)) for x, y in kept) / max(0.01, b - a)
+    out = []
+    for ln in lines:
+        if ln.words:
+            ws = [w for w in ln.words if share(float(w[1]), float(w[2])) > 0.5]
+            if ws:
+                out.append(Line(float(ws[0][1]), float(ws[-1][2]), " ".join(str(w[0]) for w in ws), ws))
+        elif share(ln.start, ln.end) > 0.5:
+            out.append(ln)
+    return out
+
+
 def chunks(line: "Line", most: int = 6, wide: int = 32) -> List[Tuple[float, float, str]]:
     """A line as short captions (at most ``most`` words, ``wide`` letters): with the words' own times when they are known,
     else its time shared out by length. A caption never ends on a single left-over word."""
