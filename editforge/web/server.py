@@ -1302,17 +1302,21 @@ class AppState:
             proj = project_mod.clean_project(self.load_project(pid), 1e9)
             st = proj["settings"]
             cuts = SU._scene_cuts(self.home / "scenes", job["fp"])
-            paths = []
+            paths: List[Any] = [None] * len(proj["pieces"])
+            free = []                                    # the sections that are followed by themselves
             for i, p in enumerate(proj["pieces"]):
                 if p["off"]:
-                    paths.append(None)
                     continue
-                hint = near[i] if near and i < len(near) else None
                 if p["follow"]["mode"] == "object" and p["follow"]["path"]:
-                    paths.append([[t, x] for t, x, _y in p["follow"]["path"]])
-                    continue
-                who = "faces" if p["follow"]["mode"] == "face" else st["follow_who"]
-                paths.append([list(q) for q in SU.range_path(job["samples"], p["start"], p["end"], cuts, who, st["follow_feel"], st["follow_room"], hint)])
+                    paths[i] = [[t, x] for t, x, _y in p["follow"]["path"]]
+                else:
+                    free.append(i)
+            ps = proj["pieces"]
+            made = SU.joined_paths(job["samples"], [(ps[i]["start"], ps[i]["end"]) for i in free], cuts,
+                                   ["faces" if ps[i]["follow"]["mode"] == "face" else st["follow_who"] for i in free], st["follow_feel"], st["follow_room"],
+                                   [near[i] if near and i < len(near) else None for i in free])
+            for i, path in zip(free, made):
+                paths[i] = [list(q) for q in path]
             out["paths"] = paths
         return out
 

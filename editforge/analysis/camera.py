@@ -201,3 +201,45 @@ def plan(a: float, b: float, window: float, talk: Any = None, other: Sequence[Po
         path += pts
         how.append(kind)
     return [(round(t, 4), round(fit(c), 5)) for t, c in path], how
+
+
+# ------------------------------------------------------------------------------------------------ an edit with small cuts
+SAME_REACH = 8.0            # pieces of one shot further apart than this are looked at by themselves
+
+
+def joined(pieces: Sequence[Dict[str, Any]], cuts: Sequence[float]) -> List[List[int]]:
+    """The edit's pieces (in the movie's own time) put back together: those that come from ONE shot of the movie are one
+    scene, however many small cuts were made in it. The camera is planned once for each, so it does not jump or start again
+    at a micro cut. [[piece numbers]]."""
+    out: List[List[int]] = []
+    for i, p in enumerate(pieces):
+        if out:
+            q = pieces[out[-1][-1]]
+            gap = p["start"] - q["end"]
+            same = -0.05 <= gap <= SAME_REACH and p.get("speed", 1.0) == q.get("speed", 1.0) \
+                and not any(q["end"] - 0.04 <= c <= p["start"] + 0.04 for c in cuts)
+            if same:
+                out[-1].append(i)
+                continue
+        out.append([i])
+    return out
+
+
+def part(path: Sequence[Point], a: float, b: float) -> List[Point]:
+    """The piece a..b of a scene's camera path. A jump to another face right after its start (or right before its end) would
+    be a flash of the first look: the piece then keeps the look it holds for longer."""
+    if not path:
+        return []
+    jumps = [(p[0], q[0]) for p, q in zip(path, path[1:]) if q[0] - p[0] <= 0.004 and abs(q[1] - p[1]) > 0.02]
+    lo, hi = a, b
+    for x, y in jumps:
+        if a < y <= a + 0.4 and b - y > y - a:
+            lo = max(lo, y)
+        elif b - 0.4 <= x < b and x - a > b - x:
+            hi = min(hi, x)
+    inner = [(t, c) for t, c in path if lo + 1e-6 < t < hi - 1e-6]
+    first, last = at(path, lo + (1e-4 if lo > a else 0.0)), at(path, hi - (1e-4 if hi < b else 0.0))
+    first = path[0][1] if first is None else first
+    last = path[-1][1] if last is None else last
+    pts = [(a, first)] + inner + [(b, last)]
+    return [(round(t, 4), round(c, 5)) for t, c in pts]

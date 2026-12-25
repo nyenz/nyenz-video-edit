@@ -645,7 +645,7 @@ class Runs:
                                  "length": round(self.state._length_of(v), 2), "sections": sum(1 for p in pc if not p.get("off"))})
                 if not clip and not vers:
                     continue
-                shorts.append(dict(s, name=(clip or {}).get("name") or s.get("name"), versions=vers,
+                shorts.append(dict({k: v for k, v in s.items() if k != "cuts"}, name=(clip or {}).get("name") or s.get("name"), versions=vers,
                                    clip_ok=bool(clip and (not clip.get("trashed") or (d.get("trashed") and clip.get("auto_trashed"))))))
             f, eta = self.progress(d)
             finals = {}
@@ -1234,7 +1234,7 @@ class Runs:
                                                            "settings": {}, "stage": "edit"})
             self._mark(proj["id"], rid)
             q["entry"] = {"clip": proj["id"], "name": base, "start": a, "end": b, "score": round(q["score"], 3), "versions": [],
-                          "notes": {}, "file": x["file"]}
+                          "notes": {}, "file": x["file"], "cuts": [round(c, 3) for c in q["reading"].cuts]}
             q["shift"] = info_["shift"]
             for label in made:
                 work.append({"q": q, "base": base, "label": label.capitalize(), "made": made[label], "clip": clip})
