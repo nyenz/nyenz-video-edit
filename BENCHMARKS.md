@@ -9,6 +9,23 @@ something faster:
 3. Add a test that keeps the two ways equal, and write the numbers here.
 4. A quicker way that can fail (another engine, the graphics chip) always has the plain way behind it.
 
+## 1.51.0: the story plan
+"Night of the Living Dead" (two clips of 6:27) and "Tears of Steel" (4:00); Odd and Even of each. Without the plan / with it:
+
+| | without | with |
+|---|---|---|
+| Remembered lines kept (3 in one clip) | Odd 0, Even 2 | Odd 3, Even 3 |
+| Moments of the plot seen (6, 5 and 8 found) | 30 of 38 | 32 of 38 |
+| Longest piece | 2.97 s | 2.91 s |
+| Lines left in part | 0 | 0 |
+| From the version's own sections | 67 to 85 % | 68 to 83 % |
+
+* The words of four edits heard again by speech to text: 7 to 20 % differ with the micro cuts, 8 to 17 % with the pauses left in.
+* Where the clips are in the plot: with the whole film lined up, both clips land within one sentence of the right place. By its own
+  words and pictures alone one of three landed wrong, so a clip alone must be much surer, or it is only shown as a guess.
+* A 4:00 or 3:30 clip gives 1:30 to 1:31, a 3:00 clip 1:11 to 1:17.
+* Time: reading up 2 to 5 s once per movie; the plan 2 to 4 s a clip, and up to 45 s more the first time for the actors' photos. The word half of CLIP adds 65 MB to the app.
+
 ## 1.50.0: the method kept to the end
 Measured on the finished edits (Odd and Even) of "Night of the Living Dead" (two parts of the 96 min film) and "Tears of Steel" (4 min).
 

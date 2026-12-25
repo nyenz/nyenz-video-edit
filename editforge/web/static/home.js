@@ -869,8 +869,8 @@ function autoReview(r) {
   H.reviewing = true;
   return el("div", { class: "auto-review" },
     el("div", { class: "auto-rev-head" },
-      el("div", { class: "t" }, el("b", { text: unsure ? unsure + " scene" + (unsure === 1 ? "" : "s") + " the app is not sure of" : "Your choices" }),
-        el("small", { text: (r.review.plan || "") + " Must keep: always in. Skip: never in." })),
+      el("div", { class: "t" }, el("b", { text: unsure ? unsure + " scene" + (unsure === 1 ? "" : "s") + " the app is not sure of" : (r.review.place || []).length ? "Is this the right place in the plot?" : "Your choices" }),
+        el("small", { text: ((r.review.place || []).length ? "Check the story plan above: with the right place, the app keeps the plot's moments. " : "") + (r.review.plan || "") + " Must keep: always in. Skip: never in." })),
       rows.some((x) => x.sure) && unsure ? toggle : null),
     list,
     el("div", { class: "row end" },
@@ -931,10 +931,11 @@ function autoCard(r) {
       el("div", { class: "t" }, el("b", { class: "ellip", text: r.name }), el("small", { class: "ellip", text: autoLine(r) })),
       el("span", { class: "pill" + cls, text: label }), acts),
     r.error ? el("p", { class: "auto-err", text: r.error }) : null,
+    r.state === "review" ? autoPlan(r) : null,
     r.state === "review" && r.review ? autoReview(r) : null,
     r.compare && !r.trashed ? autoCompared(r) : null,
     autoMovie(r),
-    autoPlan(r),
+    r.state === "review" ? null : autoPlan(r),
     ...autoBody(r, busy, shorts));
 }
 function renderAuto() {

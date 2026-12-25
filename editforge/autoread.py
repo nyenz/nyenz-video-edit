@@ -403,7 +403,8 @@ def use_plan(q: Dict[str, Any]) -> None:
     if cast is not None:
         cast.names = {w.face: w.name for w in p.who if w.face >= 0 and w.how != "seen"}
         top = max([w.told for w in p.who if w.main] or [1.0])
-        cast.told = {w.face: (min(1.0, 0.6 + 0.4 * w.told / top) if w.main else 0.25) for w in p.who if w.face >= 0}
+        cast.told = {w.face: (min(1.0, 0.6 + 0.4 * w.told / top) if w.main else 0.5 * w.seen / max(0.01, max(cast.share.values(), default=1.0)) if w.how == "seen" else 0.25)
+                     for w in p.who if w.face >= 0}
     if p.passage and not p.guess and len(q.get("lines") or []) >= 2:         # a line that is about THIS part of the story carries it
         got = M.weigh([l.text for l in q["lines"]], " ".join([p.before] + p.passage + [p.after]))
         q["worth"] = got or q.get("worth")

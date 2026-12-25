@@ -86,9 +86,13 @@ def _json(url: str, **params: Any) -> Any:
 
 
 # ------------------------------------------------------------------------------------------------ wiki pages
+LANDED: Dict[Tuple[str, str], str] = {}            # (site, the name asked for) -> the page's own name, when the first only points to it
+
+
 def raw_page(site: str, title: str) -> str:
     """The source text of a wiki page ('' when there is none). The plain address is used, not the API: it is asked far less
     often by everybody, so it answers when the API says 'too many questions'."""
+    asked = title
     for _ in range(3):
         try:
             text = fetch(f"{site}?title={urllib.parse.quote(title.replace(' ', '_'), safe='_()!,.:')}&action=raw").decode("utf-8", "replace")
@@ -98,6 +102,7 @@ def raw_page(site: str, title: str) -> str:
             raise Unreachable("it is busy")
         m = re.match(r"\s*#redirect\s*:?\s*\[\[([^\]|#]+)", text, re.I)
         if not m:
+            LANDED[(site, asked)] = title
             return text
         title = m.group(1).strip()
     return ""
@@ -282,6 +287,7 @@ def _named_in_plot(m: Movie) -> List[Tuple[str, str]]:
 
 def _wikipedia(m: Movie) -> str:
     raw = raw_page(WIKI, m.page)
+    m.page = LANDED.get((WIKI, m.page), m.page)           # (Wikidata and Wikiquote only know the page's own name)
     if not raw:
         return "no page about it"
     sec = sections(raw)
@@ -327,7 +333,7 @@ def _wikidata(m: Movie, people: List[Person]) -> str:
         p.sex = p.sex or {"Q6581097": "m", "Q6581072": "f"}.get(v("sex").rsplit("/", 1)[-1], "")
         p.photo = p.photo or v("img").replace("http://", "https://")
     people += list(seen.values())[:60]
-    return f"{len(seen)} actors, {sum(1 for p in seen.values() if p.photo)} with a photo" if seen else "it does not list the cast"
+    return f"{len(seen)} actor{'s' if len(seen) != 1 else ''}, {sum(1 for p in seen.values() if p.photo)} with a photo" if seen else "it does not list the cast"
 
 
 def quotes_of(raw: str) -> List[Quote]:
@@ -500,7 +506,7 @@ def find(page: str = "", title: str = "", year: Optional[int] = None, episode: O
          tick: Optional[Callable[[float], None]] = None, cancel: Optional[threading.Event] = None) -> Movie:
     """Everything the free places know. ``page``: its Wikipedia page (a film); ``title`` + ``episode``: a series. Never raises for
     a place that does not answer: that is written in ``places``."""
-    key = hashlib.sha1(f"v1|{page}|{title}|{episode}".lower().encode()).hexdigest()[:20]
+    key = hashlib.sha1(f"v2|{page}|{title}|{episode}".lower().encode()).hexdigest()[:20]
     file = cache / f"know-{key}.json" if cache else None
     if file is not None and file.is_file():
         try:
@@ -518,9 +524,10 @@ def find(page: str = "", title: str = "", year: Optional[int] = None, episode: O
         if stop():
             return {"name": name, "ok": False, "note": "stopped", "url": url}
         try:
-            return {"name": name, "ok": True, "note": fn(), "url": url}
+            note = fn()
+            return {"name": name, "ok": True, "got": not note.startswith(("no ", "it does not")), "note": note, "url": url}
         except FileNotFoundError:
-            return {"name": name, "ok": True, "note": "it does not know this one", "url": url}
+            return {"name": name, "ok": True, "got": False, "note": "it does not know this one", "url": url}
         except Unreachable as exc:
             return {"name": name, "ok": False, "note": f"not reached: {exc}", "url": url}
         except Exception as exc:  # noqa: BLE001 - one place with a strange answer never stops the others
@@ -533,16 +540,14 @@ def find(page: str = "", title: str = "", year: Optional[int] = None, episode: O
     data: List[Person] = []
     if page:
         with ThreadPoolExecutor(max_workers=2) as pool:      # two places at the same time (the wikis of one house share a door)
+            first = ask("Wikipedia", f"https://en.wikipedia.org/wiki/{q}", lambda: _wikipedia(m))
             wd = pool.submit(ask, "Wikidata", "https://www.wikidata.org", lambda: _wikidata(m, data))
-            wp = pool.submit(ask, "Wikipedia", f"https://en.wikipedia.org/wiki/{q}", lambda: _wikipedia(m))
-            first, second = wp.result(), wd.result()
-        m.places += [first, second]
+            wq = pool.submit(ask, "Wikiquote", f"https://en.wikiquote.org/wiki/{urllib.parse.quote(m.page.replace(' ', '_'))}", lambda: _wikiquote(m))
+            second, third = wd.result(), wq.result()
+        m.places += [first, second, third]
         names = [w for p in merge_people([m.people, data])[:10] for w in p.words()[-1:]]
         more: List[str] = []
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            wq = pool.submit(ask, "Wikiquote", f"https://en.wikiquote.org/wiki/{q}", lambda: _wikiquote(m))
-            fw = pool.submit(ask, "Fan wiki", "https://www.fandom.com", lambda: _fanwiki(m, names, more))
-            m.places += [wq.result(), fw.result()]
+        m.places.append(ask("Fan wiki", "https://www.fandom.com", lambda: _fanwiki(m, names, more)))
         m.more = more
     elif title:
         m.places.append(ask("TVmaze", "https://www.tvmaze.com", lambda: _tvmaze(m, episode, data, m.more)))

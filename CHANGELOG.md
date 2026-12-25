@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.51.0 — The app reads up on the movie, makes a story plan, and says why
+**Automation**
+* **It reads up on the movie by itself**, in Wikipedia, Wikidata, Wikiquote and the fan wikis (TVmaze for an episode): the plot, the
+  main characters and their actors, the lines people remember. Free, no account; once per movie, then kept. What every place gave,
+  or that it gave nothing or could not be reached, is shown.
+* **The story plan**: where the clip is in the plot, who matters (faces matched with the actors' photos, which are only looked at and
+  never saved), the moments and remembered lines that count more. When the app has the whole movie it lays all of it next to the plot
+  to find the place. When it can only guess, it says so, asks you, and uses nothing of the guess until you say yes.
+* **You can change the plan**: main or side characters, moments on or off, another place in the plot. While it waits for your choices,
+  or later with Run again with these changes; the finished one stays as it is.
+* Remembered lines and the plot's clearest moments are in every version, for a quarter of the length at most.
+* **Why**: every piece has a job (opening, build-up, epic moment, clash, reaction, story, ending) and a reason, in Automation and on the
+  Edit page when you press a piece. What was left out is named too.
+* A movie nobody knows: judged by who is seen most, what is said and what happens, and the app says so.
+* **Short clips reach the length**: a clip of 3:30 to 4:00 gives about 1:30. The best of what was left out comes back in, still
+  nothing over 3 s. A shorter clip gives a shorter, tight short. The length to expect is told before you start, and what was done to
+  reach it after.
+* **Fewer good lines lost**: a line whose silent part was cut counted as broken and was left out as a whole. Now only what can be heard counts.
+* A movie is also recognised when Wikipedia's search is busy.
+
 ## 1.50.0 — Automation keeps to your way of cutting, and Back goes where you were
 **Automation, Edit: your method from the first cut to the last**
 * The director is gone. It picked the edit again from the whole clip, so Odd and Even were mixed (about half of each came from the

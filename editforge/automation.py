@@ -562,8 +562,8 @@ def story_line(d: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if not k and not any(plans):
         return None
     places = (k or {}).get("places") or []
-    return {"known": bool(k and (k.get("plot") or k.get("people"))), "read": sum(1 for p in places if p.get("ok")), "missed": sum(1 for p in places if not p.get("ok")),
-            "planned": bool(plans), "keep": sum(sum(1 for m in p["moments"] if m["on"]) + sum(1 for x in p["lines"] if x["on"]) for p in plans if p)}
+    return {"known": bool(k and (k.get("plot") or k.get("people"))), "read": sum(1 for p in places if p.get("ok") and p.get("got", True)), "missed": sum(1 for p in places if not p.get("ok") or not p.get("got", True)),
+            "planned": bool(plans), "guess": sum(1 for p in plans if p and p.get("guess")), "keep": sum(sum(1 for m in p["moments"] if m["on"]) + sum(1 for x in p["lines"] if x["on"]) for p in plans if p)}
 
 
 def know_view(m: Any) -> Dict[str, Any]:
@@ -1117,7 +1117,7 @@ class Runs:
             raise EditForgeError("Stopped.", "")
         if movie is not None:
             self._update(rid, know=know_view(movie))
-        good = [p for p in (movie.places if movie is not None else []) if p["ok"]]
+        good = [p for p in (movie.places if movie is not None else []) if p["ok"] and p.get("got", True)]
         bad_ = [p for p in (movie.places if movie is not None else []) if not p["ok"]]
         if movie is not None and movie.known():
             lead = [p.name or p.actor for p in movie.main()][:4]
@@ -1128,6 +1128,9 @@ class Runs:
             note = f"This did not work ({why_not}): the clip itself is judged."
         else:
             note = "The movie is not known, so nothing could be read about it. It is judged by who is seen most, what is said and what happens."
+        empty_ = [p["name"] for p in (movie.places if movie is not None else []) if p["ok"] and not p.get("got", True)]
+        if empty_:
+            note += f" Nothing in {' and '.join(empty_)}."
         if bad_:
             note += " Not reached: " + "; ".join(f"{p['name']} ({p['note']})" if p.get("note") else p["name"] for p in bad_) + "."
         self._step(rid, "know", state="done", progress=1.0, warn=bool(why_not or bad_), note=note.strip())
@@ -1402,12 +1405,13 @@ class Runs:
         choices: Dict[str, str] = {r_["id"]: r_["suggest"] for r_ in rows}
         yours: set = set()                                # what you chose yourself (the rest is the app's idea)
         plan_note = self._length_plan(picks, lmin, lmax)
-        if rows and (ask == "always" or (ask == "unsure" and unsure)):
+        lost = [k for k, q in enumerate(picks, 1) if q.get("plan") and q["plan"].guess]      # its place in the plot is only a guess
+        if rows and (ask == "always" or (ask == "unsure" and (unsure or lost))):
             ev = threading.Event()
             self._review[rid] = ev
-            self._update(rid, state="review", review={"rows": rows, "plan": plan_note, "asked": len(rows if ask == "always" else unsure)})
-            self._step(rid, "review", note=f"Waiting for you: {len(unsure)} scene(s) the app is not sure of." if ask == "unsure"
-                       else f"Waiting for you: {len(rows)} scenes.")
+            self._update(rid, state="review", review={"rows": rows, "plan": plan_note, "asked": len(rows if ask == "always" else unsure), "place": lost})
+            self._step(rid, "review", note="Waiting for you: " + (f"{len(rows)} scenes" if ask == "always" else f"{len(unsure)} scene{'s' if len(unsure) != 1 else ''} the app is not sure of" if unsure else "all scenes are clear")
+                       + (", and where the clip is in the plot." if lost else "."))
             while not ev.wait(0.5):
                 if cancel.is_set():
                     raise EditForgeError("Stopped.", "")

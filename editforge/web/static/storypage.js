@@ -25,14 +25,14 @@ function autoPlan(r) {
   const st = r.story;
   if (r.trashed || !st) return null;
   PLAN_UI.runs[r.id] = r;
-  const open = !!PLAN_UI.open[r.id];
+  const open = PLAN_UI.open[r.id] === undefined ? r.state === "review" && st.guess > 0 : PLAN_UI.open[r.id];      // the app asks where the clip is: shown at once
   const known = st.known, good = st.read, missed = st.missed;
   const box = el("div", { class: "plan-box", "data-run": r.id });
   const head = el("button", { type: "button", class: "auto-fold" + (open ? " on" : ""), "aria-expanded": String(open), title: open ? "Hide the story plan" : "What the app knows about the movie, and what it wants to keep" },
     el("span", { class: "auto-dot " + (known ? "ok" : "run") }, icon(known ? "check" : "warn", "s")),
     el("span", { class: "t" }, el("b", { text: "Story plan" }),
       el("small", { text: (known ? "Read in " + good + " place" + (good === 1 ? "" : "s") + (missed ? ", " + missed + " gave nothing" : "") : "The movie is not known: judged by the clip itself")
-        + (st.planned ? " · " + (st.keep ? st.keep + " moment" + (st.keep === 1 ? "" : "s") + " and lines that count more" : "no special moments") : "") + (planTouched(r.id) ? " · changed by you" : "") })),
+        + (st.planned ? " · " + (st.keep ? st.keep + " moment" + (st.keep === 1 ? "" : "s") + " and lines that count more" : "no special moments") : "") + (st.guess ? " · where it is in the plot is a guess" : "") + (planTouched(r.id) ? " · changed by you" : "") })),
     icon("chev", "s"));
   head.addEventListener("click", () => { PLAN_UI.open[r.id] = !open; planRedraw(r); });
   box.append(head);
@@ -69,7 +69,7 @@ async function planAgain(r) {
 }
 function planPlaces(k) {
   const row = el("div", { class: "plan-places" });
-  for (const p of k.places) row.append(el("div", { class: "plan-place" + (p.ok ? " ok" : "") }, icon(p.ok ? "check" : "warn", "s"),
+  for (const p of k.places) row.append(el("div", { class: "plan-place" + (p.ok && p.got !== false ? " ok" : p.ok ? " none" : "") }, icon(p.ok && p.got !== false ? "check" : p.ok ? "x" : "warn", "s"),
     el("span", { class: "t" }, el("b", { text: p.name }), el("small", { text: p.note || (p.ok ? "Read" : "Nothing found") }))));
   return el("div", { class: "plan-sec" }, el("h4", { text: "Where it read about the movie" }), row, k.line ? el("p", { class: "note", text: k.line }) : null);
 }
@@ -84,7 +84,8 @@ function planClip(r, p, n) {
   const from = ((PLAN_UI.changes[r.id] || {})[n] || {}).from;
   // where in the plot
   const where = el("div", { class: "plan-sec" }, el("div", { class: "row between" }, el("h4", { text: "Where it is in the plot" }),
-    can && r.know && r.know.plot.length ? btn(p.guess ? "Choose the place" : p.where[0] < 0 ? "Choose the place" : "Not here?", { icon: "edit", cls: "sm ghost", onclick: () => planPick(r, p, n) }) : null));
+    can && r.know && r.know.plot.length ? el("div", { class: "row" }, p.guess && from === undefined ? btn("Yes, it is here", { icon: "check", cls: "sm", onclick: () => { planChange(r.id, n).from = p.where[0]; planRedraw(r); } }) : null,
+      btn(p.where[0] < 0 ? "Choose the place" : "Not here?", { icon: "edit", cls: "sm ghost", onclick: () => planPick(r, p, n) })) : null));
   if (from !== undefined && r.know) where.append(el("p", { class: "plan-say", text: r.know.plot.slice(from, from + 2).join(" ") }), el("p", { class: "note", text: "Chosen by you. Its moments are looked for when it runs with this." }));
   else {
     if (p.passage.length) where.append(p.before ? el("p", { class: "plan-say far", text: p.before }) : "", el("p", { class: "plan-say", text: p.passage.join(" ") }), p.after ? el("p", { class: "plan-say far", text: p.after }) : "");
@@ -163,5 +164,5 @@ async function showWhy(v) {
   }
   const sum = Object.entries(count).sort((a, b) => b[1] - a[1]).map(([k, s]) => (JOBS[k] || k) + " " + Math.round(s) + " s").join(" · ");
   await dialogBox("Why each piece is in " + v.name.split(" - ").pop(), [el("p", { class: "hint num", text: pieces.length + " pieces, " + mss(t) + ". " + sum }), list],
-    [["Close", null, "ghost"], ["Open in Edit", () => { location.href = "/edit?p=" + v.id; return true; }, "primary"]]);
+    [["Close", null, "ghost"], ["Open in Edit", () => { location.href = "/edit?p=" + v.id; return true; }, "primary"]], (_done, dlg) => dlg.classList.add("roomy"));
 }

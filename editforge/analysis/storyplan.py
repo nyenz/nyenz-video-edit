@@ -101,8 +101,22 @@ def seen_as(sentence: str, people: Sequence[K.Person], last: str = "") -> List[s
             subject = m.group(1)
         elif subject and re.match(r"[a-z]+(?:s|es)\b", part):       # 'boards the windows': who does it was said before
             part = subject + " " + part
-        out.append(" ".join(part.split()).strip(" .,;:").lower())
+        t_ = " ".join(part.split()).strip(" .,;:").lower()
+        if not re.fullmatch(r"\w+ (?:a man|a woman|someone)", t_):       # 'siblings a woman': names in a row, nothing happens
+            out.append(t_)
     return list(dict.fromkeys(out))[:4] or [" ".join(t.split()).lower()[:200]]
+
+
+def in_words(sentence: str, people: Sequence[K.Person], phrase: str) -> str:
+    """The plot's own words for a phrase of seen_as (its names are back)."""
+    for part in _LINK.split(re.sub(r"\s*\([^)]*\)", "", sentence)):
+        part = " ".join(part.split()).strip(" .,;:")
+        if len(part.split()) >= 3 and phrase in seen_as(part, people):
+            return part
+        tail = seen_as(part, people)[0] if len(part.split()) >= 3 else ""
+        if tail and phrase.endswith(tail):                   # 'boards the windows': its subject stood in the part before
+            return part
+    return " ".join(sentence.split()) if len(sentence) <= 110 else sentence[:107].rsplit(" ", 1)[0] + "…"
 
 
 def _z(row: Any) -> Any:
@@ -206,7 +220,7 @@ def moments_of(movie: K.Movie, where: Tuple[int, int], tables: Dict[str, Any], s
             z = _z(S[k])
             j = int(np.argmax(z))
             if float(z[j]) >= SHOWN and not getattr(seen[j], "credits", False):
-                out.append(Moment(Q[k].replace("a scene of a film: ", ""), tuple(seen[j].span), round(float(z[j]), 2)))
+                out.append(Moment(in_words(movie.plot[i], movie.people, Q[k].replace("a scene of a film: ", "")), tuple(seen[j].span), round(float(z[j]), 2)))
     if tables.get("says") is not None:
         M, wins = tables["says"]
         for i in range(where[0], where[1] + 1):
@@ -290,6 +304,9 @@ def face_of(photo: bytes) -> Any:
     return vec
 
 
+_FACES: Dict[str, Any] = {}          # photo address -> its face's numbers, while the app is open (never saved)
+
+
 def small_photo(url: str) -> str:
     """The address of a small copy (Wikimedia makes one of any size)."""
     return url + ("&" if "?" in url else "?") + "width=500" if "Special:FilePath" in url else url
@@ -315,7 +332,9 @@ def match_faces(movie: K.Movie, cast: Any, cancel: Optional[threading.Event] = N
         if cancel is not None and cancel.is_set():
             return {}
         try:
-            v = face_of(get(p.photo))
+            if p.photo not in _FACES:
+                _FACES[p.photo] = face_of(get(p.photo))
+            v = _FACES[p.photo]
         except Exception:  # noqa: BLE001 - a photo that is gone or strange: this one is found by name only
             v = None
         row = {}
@@ -349,7 +368,7 @@ def who_is_here(movie: K.Movie, passage: Sequence[str], lines: Sequence[Any], fa
         in_plot, named = has(p, text), has(p, said)
         if g < 0 and not in_plot and not named:
             continue
-        v = 0.5 * p.told + (0.3 if in_plot else 0.0) + (0.2 * share.get(g, 0.0) / top if g >= 0 else 0.0)
+        v = 0.5 * p.told + (0.3 if in_plot else 0.0) + (0.35 * share.get(g, 0.0) / top if g >= 0 else 0.0)
         out.append(Who(p.name or p.actor, p.actor, round(v, 3), g, "face" if g >= 0 else "plot" if in_plot else "named", places=len(p.places), seen=round(share.get(g, 0.0), 3)))
     taken = {w.face for w in out}
     for n, (g, sh) in enumerate(sorted(share.items(), key=lambda kv: -kv[1])[:4], 1):      # faces nobody could name: still people of this clip
@@ -484,7 +503,7 @@ def why(r: Any, kept: Sequence[Span], own: Sequence[Span], plan: Optional[Plan] 
             parts.append(f"a line people remember: “{k.text[:70]}”")
         if m is not None:
             job = "epic moment"
-            parts.append(("the plot: " if not m.heard else "they talk about it: ") + m.text[:110] + (f" (told in {m.places} places)" if m.places > 1 else ""))
+            parts.append(("looks like the plot's moment: " if not m.heard else "they talk about it: ") + m.text[:110] + (f" (told in {m.places} places)" if m.places > 1 else ""))
         if hits:
             job = job or "clash"
             parts.append("a hit lands")

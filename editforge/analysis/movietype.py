@@ -150,7 +150,7 @@ def by_address(title: str, year: Optional[int]) -> Optional[Dict[str, Any]]:
             continue                                         # (first shown at a festival, a year before the cinemas: the same film)
         kind = type_from_text(lead[0], re.findall(r"\[\[Category:([^\]|]+)", raw))
         if kind:
-            return {"type": kind, "how": "wikipedia", "page": page, "line": lead[0][:220]}
+            return {"type": kind, "how": "wikipedia", "page": K.LANDED.get((K.WIKI, page), page), "line": lead[0][:220]}
     return None
 
 
