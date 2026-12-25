@@ -1003,7 +1003,7 @@ def clean_project(raw: Any, duration: float) -> Dict[str, Any]:
 
 STAGES = ("edit", "final", "studio")      # studio: outside the pipeline, any video, every tool
 _PARENT = re.compile(r"^[0-9a-f]{12}$")
-META_KEYS = ("stage", "parent", "version", "task", "task_done", "auto", "auto_trashed")   # auto: made by this Automation run     # task: work the app does for it in the background
+META_KEYS = ("stage", "parent", "version", "why", "task", "task_done", "auto", "auto_trashed")   # auto: made by this Automation run     # task: work the app does for it in the background
 
 
 def clean_meta(raw: Any) -> Dict[str, str]:
@@ -1018,6 +1018,22 @@ def clean_meta(raw: Any) -> Dict[str, str]:
     version = " ".join(str(raw.get("version") or "").split())[:24]
     if version:
         out["version"] = version
+    why = clean_why(raw.get("why"))
+    if why:
+        out["why"] = why
+    return out
+
+
+def clean_why(raw: Any) -> List[List[Any]]:
+    """Why the app kept each piece (an automation's version): [start, end, its job, the reason], in the video's own time."""
+    out: List[List[Any]] = []
+    for x in raw[:2000] if isinstance(raw, list) else []:
+        try:
+            a, b = round(float(x[0]), 3), round(float(x[1]), 3)
+            if b > a >= 0:
+                out.append([a, b, str(x[2])[:24], str(x[3])[:240]])
+        except (TypeError, ValueError, IndexError):
+            continue
     return out
 
 

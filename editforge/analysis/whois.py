@@ -63,6 +63,8 @@ class Cast:
     faces: List[Seen] = field(default_factory=list)
     order: List[int] = field(default_factory=list)          # people, most seen first
     share: Dict[int, float] = field(default_factory=dict)   # person -> share of the looks with a face they are in
+    told: Dict[int, float] = field(default_factory=dict)    # person -> 0..1, how much the film is about them (when that is known)
+    names: Dict[int, str] = field(default_factory=dict)     # person -> the character's name (when that is known)
 
     def in_shot(self, a: float, b: float) -> List[Seen]:
         return [f for f in self.faces if a <= f.t < b]
@@ -73,8 +75,13 @@ class Cast:
         top = max(self.share.values(), default=0.0)
         for f in self.in_shot(a, b):
             if f.person >= 0 and top > 0:
-                best = max(best, self.share.get(f.person, 0.0) / top)
+                seen = self.share.get(f.person, 0.0) / top
+                best = max(best, self.told.get(f.person, 0.6 * seen) if self.told else seen)
         return best
+
+    def named(self, a: float, b: float) -> List[str]:
+        """Who is seen in a..b, by name, the biggest face first."""
+        return list(dict.fromkeys(self.names[f.person] for f in sorted(self.in_shot(a, b), key=lambda f: -f.box[3]) if f.person in self.names))
 
     def feeling(self, a: float, b: float) -> Tuple[str, float]:
         """The strongest feeling on a face in a..b (big faces count more)."""

@@ -1077,3 +1077,12 @@ async function openInEditor(fileId, interval) {
     window.location.href = "/edit?p=" + r.project.id;
   } catch (e) { toast(errText(e), true); }
 }
+
+/** The reason the app gave for a piece ([start, end, job, reason]): the one that covers most of it. */
+function whyOf(why, p) {
+  let best = null, most = 0.5 * (p.end - p.start);
+  for (const w of why || []) { const c = Math.min(w[1], p.end) - Math.max(w[0], p.start); if (c >= most) { most = c; best = w; } }
+  return best;
+}
+/** About how long the short of a clip this long will be: [from, to] in seconds (the same sum as the app's own, method.expect). */
+function expectShort(clip, lmin, lmax) { const low = Math.min(lmin, 0.36 * clip); return [low, Math.max(low, Math.min(lmax, 0.43 * clip))]; }

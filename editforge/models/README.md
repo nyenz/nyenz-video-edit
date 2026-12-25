@@ -19,6 +19,9 @@
 * `clip_vision.onnx`: CLIP ViT-B/32 image encoder (OpenAI, MIT, `clip.LICENSE`), 8-bit, as converted by Xenova
   (https://huggingface.co/Xenova/clip-vit-base-patch32). `clip_labels.json`: the scene kinds, turned into CLIP's numbers
   once with its text encoder (`tools/make_clip_labels.py`). Used by "See what is on screen".
+* `clip_text.onnx`: the other half of the same model, CLIP ViT-B/32's text encoder (OpenAI, MIT, `clip.LICENSE`), 8-bit, as
+  converted by Xenova (same page). SHA-256 73baab855d406190da9faa498cfedf65f15cf309f4cc7385b7b032e6d08e5c3a.
+  `clip_words.json.gz`: its word list. Used by "The story plan": it finds what the plot tells in the pictures.
 * `realesr_general_x4v3.onnx`: Real-ESRGAN realesr-general-x4v3 (Xintao Wang et al., BSD 3-Clause,
   `realesrgan.LICENSE`). SHA-256 09b757accd747d7e423c1d352b3e8f23e77cc5742d04bae958d4eb8082b76fa4. Used by Export's
   "Sharpen the picture".

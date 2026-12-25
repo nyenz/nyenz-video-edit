@@ -79,8 +79,8 @@ def test_a_clip_that_is_too_short_gives_a_shorter_short_and_says_so():
     got, _ = M.make(c, 90, 100)
     v = got["odd"]
     assert v.notes["short"] and 25 < v.notes["length"] < 60
-    assert v.notes["own"] >= 0.6                                                     # nothing borrowed to fill it up
-    assert any("shorter than you asked" in x for x in M.issues(c, v, 90, 100))
+    assert v.notes["own"] >= 0.6                                                     # filled up mostly from its own sections
+    assert any("shorter than the 1:30 you asked" in x for x in M.issues(c, v, 90, 100))
 
 
 def test_talk_that_runs_on_is_cut_only_between_words():

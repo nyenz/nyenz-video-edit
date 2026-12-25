@@ -655,14 +655,24 @@ function autoHow() {
   });
 }
 /** The settings, the same for both: name, how many (movie only), length range, versions. Resolves the body to send, or null. */
-async function autoSettings(mode, line) {
+async function autoSettings(mode, line, lens) {
   const o = autoSaved();
   const name = el("input", { class: "input", placeholder: mode === "movie" ? "From the file name" : "Optional: the movie's name (for its type)", maxlength: "60", "aria-label": "Movie name" });
+  const long = el("p", { class: "note num auto-expect" });
+  const sayLong = () => {                                  // how long the shorts will be, before anything starts
+    if (!lens || !lens.length) { long.hidden = true; return; }
+    const [lo, hi] = o.range.split("-").map(Number);
+    const about = (d) => { const [a, b] = expectShort(d, lo, hi); return mss(a) === mss(b) ? mss(a) : mss(a) + " to " + mss(b); };
+    const less = lens.filter((d) => expectShort(d, lo, hi)[1] < lo).length;
+    long.textContent = "About: " + lens.slice(0, 4).map((d) => "a " + mss(d) + " clip gives " + about(d)).join(", ") + (lens.length > 4 ? ", …" : "") + "."
+      + (less ? " " + (lens.length === 1 ? "It is" : less + " of them " + (less === 1 ? "is" : "are")) + " shorter than you asked, to stay tight." : "");
+  };
+  sayLong();
   const body = [
     el("p", { class: "hint", text: line }),
     el("div", { class: "field" }, el("span", { text: "Movie name" }), name),
     mode === "movie" ? el("div", { class: "field" }, el("span", { text: "How many shorts" }), segmented(["1", "2", "3", "4", "5", "6", "8", "10"].map((v) => [v, v]), o.shorts, (v) => { o.shorts = v; })) : null,
-    el("div", { class: "field" }, el("span", { text: "Length of each (1:30–1:40 is the best for Shorts)" }), segmented(AUTO_RANGES, o.range, (v) => { o.range = v; })),
+    el("div", { class: "field" }, el("span", { text: "Length of each (1:30–1:40 is the best for Shorts)" }), segmented(AUTO_RANGES, o.range, (v) => { o.range = v; sayLong(); }), long),
     el("div", { class: "field" }, el("span", { text: "Versions" }), segmented([["both", "Odd and Even"], ["odd", "Odd only"]], o.versions, (v) => { o.versions = v; })),
     el("div", { class: "field" }, el("span", { text: "Ask me about scenes" }), segmented([["unsure", "When not sure"], ["always", "Always"], ["never", "Never"]], o.ask, (v) => { o.ask = v; })),
     el("div", { class: "field" }, el("span", { text: "Separate the voices first (hears the words better; the slowest step)" }), segmented([["on", "Yes, best result"], ["off", "No, quicker"]], o.split, (v) => { o.split = v; })),
@@ -687,11 +697,13 @@ async function autoClips() {
   let made = [];
   try { made = (await api("/api/clips/made")).clips; } catch (e) { toast(errText(e), true); return; }
   const chosen = new Map();                                // file id -> name
+  const secs = new Map();                                  // file id -> how long it is
   const movies = new Map();                                // file id -> the movie it was cut from (to recognise it)
   const list = el("div", { class: "auto-pick" });
   const count = el("span", { class: "note num" });
   const paint = () => { count.textContent = chosen.size ? chosen.size + " chosen" : "None chosen"; };
-  const row = (file, name, sub, thumb, movie) => {
+  const row = (file, name, sub, thumb, movie, len) => {
+    secs.set(file, len);
     if (movie) movies.set(file, movie);
     const r = el("button", { type: "button", class: "auto-pick-row", "aria-pressed": "false" },
       thumb ? el("img", { class: "thumb", alt: "", src: thumb, loading: "lazy" }) : el("span", { class: "thumb" }, icon("film")),
@@ -705,11 +717,11 @@ async function autoClips() {
   };
   const none = el("p", { class: "hint", text: "No made clips yet. Add videos from your computer below." });
   if (!made.length) list.append(none);
-  for (const c of made) list.append(row(c.file, c.name, fmtTime(c.length, 1) + " · " + (c.clipset_name || c.movie) + (c.in_use ? " · in use" : ""), thumbUrl(c.file, 0.5), c.movie || c.clipset_name));
+  for (const c of made) list.append(row(c.file, c.name, fmtTime(c.length, 1) + " · " + (c.clipset_name || c.movie) + (c.in_use ? " · in use" : ""), thumbUrl(c.file, 0.5), c.movie || c.clipset_name, c.length));
   const add = btn("Add a video from my computer", { icon: "plus", cls: "ghost", onclick: async () => {
     try {
       const d = await chooseFile("video"); if (!d) return;
-      const r = row(d.id, d.name, fmtTime(d.duration, 1) + " · from your computer", thumbUrl(d.id, 0.5));
+      const r = row(d.id, d.name, fmtTime(d.duration, 1) + " · from your computer", thumbUrl(d.id, 0.5), "", d.duration);
       if (chosen.has(d.id)) { toast("That one is in the list already."); return; }
       none.remove(); list.prepend(r); r.click(); list.scrollTop = 0;
     } catch (e) { toast(errText(e), true); }
@@ -719,7 +731,7 @@ async function autoClips() {
     [["Cancel", null, "ghost"], ["Next", () => true, "primary"]]);
   if (!ok) return;
   if (!chosen.size) { toast("Choose at least one clip.", true); return; }
-  const b = await autoSettings("clips", chosen.size + " clip" + (chosen.size > 1 ? "s" : "") + ": " + [...chosen.values()].slice(0, 3).join(", ") + (chosen.size > 3 ? " …" : ""));
+  const b = await autoSettings("clips", chosen.size + " clip" + (chosen.size > 1 ? "s" : "") + ": " + [...chosen.values()].slice(0, 3).join(", ") + (chosen.size > 3 ? " …" : ""), [...chosen.keys()].map((f) => secs.get(f)).filter(Boolean));
   if (!b) return;
   try {
     const hints = [...new Set([...chosen.keys()].map((f) => movies.get(f)).filter(Boolean))];
@@ -751,14 +763,14 @@ function autoBar(f) {
 function autoMovie(r) {
   const k = r.kind;
   if (!k || !k.type || r.trashed) return null;
-  const known = k.how === "wikipedia";
+  const known = k.how === "wikipedia" || k.how === "tvmaze";
   const busy = r.state === "running" || r.state === "waiting";
   const typeName = k.type[0].toUpperCase() + k.type.slice(1);
   return el("div", { class: "auto-movie" + (known ? " known" : "") },
     icon(known ? "check" : "warn", "s"),
     el("span", { class: "t" },
       el("b", { text: known ? "Recognised: " + k.page : "Movie not recognised" }),
-      el("small", { text: known ? typeName + " movie (from Wikipedia)" + (k.line ? " · " + k.line : "")
+      el("small", { text: known ? (k.how === "tvmaze" ? "An episode (from TVmaze). Type from the sound: " + typeName : typeName + " movie (from Wikipedia)") + (k.line ? " · " + k.line : "")
         : "Type guessed from the sound: " + typeName + "." + (k.tried && k.tried.length ? " Looked for: " + k.tried.join(", ") + "." : "") })),
     busy ? null : btn(known ? "Not this movie?" : "Give its name", { icon: "edit", cls: "sm ghost", onclick: () => autoName(r) }));
 }
@@ -851,14 +863,14 @@ function autoReview(r) {
   } });
   const send = async (decide) => {
     H.reviewing = false;
-    try { await api("/api/auto/" + r.id + "/choose", { method: "POST", json: decide ? { decide: true } : { choices: TOUCHED[r.id] || {} } }); delete REVIEW[r.id]; toast(decide ? "The app decides. Going on." : "Thanks: going on with your choices."); await loadAll(); }
+    try { await api("/api/auto/" + r.id + "/choose", { method: "POST", json: decide ? { decide: true } : { choices: TOUCHED[r.id] || {}, plan: PLAN_UI.changes[r.id] || {} } }); delete REVIEW[r.id]; delete PLAN_UI.changes[r.id]; toast(decide ? "The app decides. Going on." : "Thanks: going on with your choices."); await loadAll(); }
     catch (e) { toast(errText(e), true); }
   };
   H.reviewing = true;
   return el("div", { class: "auto-review" },
     el("div", { class: "auto-rev-head" },
-      el("div", { class: "t" }, el("b", { text: unsure ? unsure + " scene" + (unsure === 1 ? "" : "s") + " the app is not sure of" : "Your choices" }),
-        el("small", { text: (r.review.plan || "") + " Must keep: always in. Skip: never in." })),
+      el("div", { class: "t" }, el("b", { text: unsure ? unsure + " scene" + (unsure === 1 ? "" : "s") + " the app is not sure of" : (r.review.place || []).length ? "Is this the right place in the plot?" : "Your choices" }),
+        el("small", { text: ((r.review.place || []).length ? "Check the story plan above: with the right place, the app keeps the plot's moments. " : "") + (r.review.plan || "") + " Must keep: always in. Skip: never in." })),
       rows.some((x) => x.sure) && unsure ? toggle : null),
     list,
     el("div", { class: "row end" },
@@ -908,18 +920,22 @@ function autoCard(r) {
       const n = (s.notes || {})[v.version] || {};
       const best = s.best && s.best === v.version;
       const tip = (n.longest ? "Longest piece " + n.longest.toFixed(1) + " s, " + Math.round((n.own || 0) * 100) + " % from its own sections. " : "") + (n.issues && n.issues.length ? "Look at: " + n.issues.join("; ") + "." : "All rules kept.");
-      row.append(btn(v.name.split(" - ").pop() + " · " + mss(v.length), { icon: "layers", cls: "sm" + (best ? " best" : ""), title: tip + (best ? " The stronger of the two." : "") + " Open it to check.", onclick: () => { location.href = "/edit?p=" + v.id; } }));
+      row.append(btn(v.name.split(" - ").pop() + " · " + mss(v.length), { icon: "layers", cls: "sm" + (best ? " best" : ""), title: tip + (best ? " The stronger of the two." : "") + " Open it to check.", onclick: () => { location.href = "/edit?p=" + v.id; } }),
+        btn("Why", { cls: "sm ghost", title: "Why each piece of " + v.name.split(" - ").pop() + " is there", onclick: () => showWhy(v) }));
     }
-    shorts.append(row);
+    const said = versionNotes(s);
+    shorts.append(...[row, said].filter(Boolean));
   }
   return el("div", { class: "auto-run" },
     el("div", { class: "auto-head" },
       el("div", { class: "t" }, el("b", { class: "ellip", text: r.name }), el("small", { class: "ellip", text: autoLine(r) })),
       el("span", { class: "pill" + cls, text: label }), acts),
     r.error ? el("p", { class: "auto-err", text: r.error }) : null,
+    r.state === "review" ? autoPlan(r) : null,
     r.state === "review" && r.review ? autoReview(r) : null,
     r.compare && !r.trashed ? autoCompared(r) : null,
     autoMovie(r),
+    r.state === "review" ? null : autoPlan(r),
     ...autoBody(r, busy, shorts));
 }
 function renderAuto() {

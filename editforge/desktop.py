@@ -302,6 +302,13 @@ def _splits(model: Path) -> bool:
     return v > 4 * (m + e)
 
 
+def _words_seen() -> bool:
+    """The word half of CLIP: two ways to say the same thing are nearer than two different things."""
+    from .analysis import clipwords
+    v = clipwords.embed(["a man fighting with a sword", "a sword fight between two men", "a bowl of fruit on a table"])
+    return float(v[0] @ v[1]) > float(v[0] @ v[2]) + 0.05
+
+
 def check_readers() -> List[Tuple[bool, str]]:
     """Every AI reader is really run once on a little sound or a picture (being able to load is not enough: speech to text once
     loaded fine and then failed on every file, because a part it uses had changed)."""
@@ -329,6 +336,7 @@ def check_readers() -> List[Tuple[bool, str]]:
         import cv2  # noqa: F401
         pic = np.zeros((360, 640, 3), np.uint8)
         run("sees what is on screen", lambda: abs(sum(onscreen.judge([pic])[0]["groups"].values()) - 1) < 0.02)
+        run("knows what words look like", _words_seen)
         run("reads faces", lambda: whois.available() and whois.read_face(np.full((200, 200, 3), 120, np.uint8), [(70, 80), (130, 80), (100, 110), (78, 140), (122, 140)])[0] is not None)
         from . import accel
         out.append((accel.core() is not None or not getattr(sys, "frozen", False), accel.report()))        # the fast engine must be in the app

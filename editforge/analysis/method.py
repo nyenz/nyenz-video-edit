@@ -9,8 +9,9 @@
     4. 4th second  the version is one video again; one second in every four goes. The cut slides a little, off a word or a
                    hit and onto the weakest moment near it; what one group of four cannot give, the next ones do
     5. too long    looked at again
-    6. length      whole pieces go, the weakest first (a line never in part), until the length fits. A clip that is too short
-                   gives a shorter short: nothing is borrowed from the other version
+    6. length      whole pieces go, the weakest first (a line never in part), until the length fits. A short clip is filled up
+                   from what is left of it, the best first and tight: its own sections, then pieces made a little longer into the
+                   moment beside them, then some of the 4th seconds - never dead air, never a piece over 2.5 s
 ``rules`` then measures the result. Nothing after this may choose sections again.
 
 Times are the video's own seconds. Everything is arithmetic on what the readers found (story.Reading) and on the sound itself.
@@ -146,13 +147,14 @@ class Clip:
     """A clip's maps, made once and used by every try."""
 
     def __init__(self, r: S.Reading, banned: Sequence[Span] = (), protect: Sequence[Span] = (), pcm: Any = None, sr: int = 16000,
-                 voices: bool = False, air: Sequence[Span] = ()):
+                 voices: bool = False, air: Sequence[Span] = (), must: Sequence[Span] = ()):
         """``pcm``: the clip's sound from r.span[0] (the voices alone when ``voices``)."""
         import numpy as np
         self.r, self.span = r, r.span
         self.a, self.b = r.span
         self.n = int(math.ceil((self.b - self.a) / DT)) + 1
-        self.banned, self.protect = S.norm(banned), S.norm(protect)
+        self.must = S.sub(must, S.norm(banned)) if must else []         # what every version has: remembered lines, the plot's clearest moments
+        self.banned, self.protect = S.norm(banned), S.norm(list(protect) + self.must)
         self.says, self.words = says_of(r)
         self.env = envelope(pcm, sr) if pcm is not None and len(pcm) else None
         self.voices = voices
@@ -240,7 +242,7 @@ class Clip:
         worth = np.zeros(n, np.float64)
         for sh in r.shots:
             i0, i1 = self.ix(sh.span[0]), self.ix(sh.span[1])
-            worth[i0:i1] = 0.55 * sh.importance + 0.25 * sh.act
+            worth[i0:i1] = 0.55 * sh.importance + 0.25 * sh.act + 0.35 * sh.key
         for i in range(0, n, 25):                            # half a second at a time: how the clip was judged
             worth[i:i + 25] += 0.30 * min(1.2, max(0.0, r.score(float(at[i]), float(at[min(n - 1, i + 24)]) + DT)))
         for t, w in self.hits:
@@ -293,6 +295,15 @@ class Clip:
 
     def edge(self, t: float) -> float:
         return float(self.cost[self.ix(t)])
+
+    def heard(self, w: Any) -> List[Span]:
+        """The part of a word's written time where there is a voice."""
+        i = max(0, bisect.bisect_left(self.pauses, (w.a, 0.0)) - 1)
+        near = []
+        while i < len(self.pauses) and self.pauses[i][0] < w.b:
+            near.append(self.pauses[i])
+            i += 1
+        return S.sub([(w.a, w.b)], near) if near else [(w.a, w.b)]
 
     def mute(self, a: float, b: float) -> bool:
         """Is no word said in a..b?"""
@@ -365,6 +376,9 @@ def extend(c: Clip, own: Sequence[Span]) -> Tuple[List[Span], Dict[str, int], Li
             asks.append((-9.0, i, 0.0))
             continue
         share, need = got / whole, whole - got
+        if c.must and S.covered(c.must, (s.a, s.b)) > 0.5 * (s.b - s.a):      # everybody waits for this line: in, in every version
+            asks.append((9.0, i, need))
+            continue
         loved = 0.3 if S.covered(c.protect, (s.a, s.b)) > 0.5 * (s.b - s.a) else 0.0
         if share < 0.05 and s.weight + loved < 0.97:
             if got > 0:
@@ -381,7 +395,7 @@ def extend(c: Clip, own: Sequence[Span]) -> Tuple[List[Span], Dict[str, int], Li
             continue
         s = c.says[i]
         new = S.add(k, S.sub([around(c, s)], c.banned)) if good >= 0.42 else k
-        if good >= 0.42 and away(new) <= FAR * size:
+        if good >= 9.0 or (good >= 0.42 and away(new) <= FAR * size):
             k = new
             notes["finished"] += 1
             done.add(i)
@@ -400,6 +414,11 @@ def extend(c: Clip, own: Sequence[Span]) -> Tuple[List[Span], Dict[str, int], Li
             k = S.sub(k, [(max(lo, a - 0.05), min(hi, b + 0.05))])
             notes["left_out"] += 1
             done.add(i)
+    for a, b in c.must:                                  # a moment without words: its middle is seen
+        size_ = min(1.6, b - a)
+        want = ((a + b - size_) / 2, (a + b + size_) / 2)
+        if inside(k, [(a, b)]) < 0.5 * size_ and c.mute(*want):
+            k = S.add(k, S.sub([want], c.out))
     for t, w in c.hits:                                  # a hit half seen: the moment before and after it
         if inside(k, [(t - 0.15, t + 0.25)]) >= 0.1:
             want = (max(c.a, t - 0.35), min(c.b, t + 0.55))
@@ -760,6 +779,84 @@ def fit(c: Clip, k: Sequence[Span], lmin: float, lmax: float, own: Sequence[Span
     return k, notes
 
 
+OWN_LEAST = 0.62            # a filled-up version still comes from its own sections for at least this share
+TAKEN_LEAST = 0.12          # ... and at least this share of it was taken out by the 4th second
+TIGHT = 0.43                # a short is at most this share of its clip (4:00 can give 1:40, 3:00 gives 1:17): more would not be an edit
+
+
+def fill(c: Clip, k: Sequence[Span], own: Sequence[Span], gone: Sequence[Span], of: float, lmin: float) -> Tuple[List[Span], Dict[str, float]]:
+    """Too short: the best of what is left comes in, a little at a time, until ``lmin``. A bit never makes a piece longer than
+    LONG, never holds half a word or half a line, and is never dead air."""
+    notes = {"fill_own": 0.0, "fill_more": 0.0, "fill_4th": 0.0}
+    k = S.norm(k)
+    lmin = min(lmin + 0.4, TIGHT * (c.b - c.a))
+    length = S.total(k)
+    if length >= lmin or not k:
+        return k, notes
+    mine = S.sub(own, c.out)
+    free = S.sub(S.sub([c.span], c.out), k)
+    gone = S.norm(gone)
+    taken = S.total(gone)
+    in_ = [i for i in range(len(c.says)) if c.sent(k, i)[0] > 0.05]
+    cands: List[Tuple[float, Span, str]] = []
+
+    def offer(a: float, b: float, extra: float = 0.0) -> None:
+        for x, y in S.inter([(a, b)], free):
+            if y - x < 0.25:
+                continue
+            lines = set(c.say_at[c.ix(x):c.ix(y) + 1].tolist()) - {-1}
+            for i in lines:                              # a line comes in whole (its pauses may stay out), or not at all
+                s_ = c.says[i]
+                got = inside([(x, y)], [(w.a, w.b) for w in c.words[s_.w0:s_.w1]] or [(s_.a, s_.b)])
+                if got > 0.02 and (i in in_ or got < c.sent([c.span], i)[1] - 0.05):
+                    return
+            back = inside(gone, [(x, y)]) > 0.5 * (y - x)
+            home = inside(mine, [(x, y)]) > 0.5 * (y - x)
+            kind = "fill_4th" if back else "fill_own" if home else "fill_more"
+            rate = c.value(x, y) / (y - x) - 0.35 * (min(1.5, c.edge(x)) + min(1.5, c.edge(y))) / 2
+            cands.append((rate + extra + (0.35 if home and not back else 0.0) - (0.15 if back else 0.0), (x, y), kind))
+    for a, b in mine:                                    # its own sections that were left out, or cut short
+        offer(a, b)
+    for s in c.says:                                     # whole lines of its own
+        a, b = around(c, s)
+        if b - a <= HARD:
+            offer(a, b, 0.2)
+    for a, b in k:                                       # pieces made longer, to either side
+        for d in (0.3, 0.5, 0.8, 1.2, 1.6):
+            offer(b, min(c.b, b + d), 0.15)
+            offer(max(c.a, a - d), a, 0.10)
+    for a, b in gone:
+        offer(a, b)
+    for _pass in range(3):
+        n = 0
+        for _rate, (x, y), kind in sorted(cands, key=lambda q: -q[0]):
+            if length >= lmin:
+                break
+            if inside(k, [(x, y)]) > 0.02 or (kind == "fill_4th" and taken - (y - x) < TAKEN_LEAST * of):
+                continue
+            new = S.add(k, [(x, y)])
+            i = bisect.bisect_right([q[0] for q in new], x + 1e-6) - 1
+            if new[i][1] - new[i][0] > LONG + 0.02:      # it would run on: a little less of it, or not at all
+                over = new[i][1] - new[i][0] - LONG
+                if y - x - over < 0.25 or over > 0.6 * (y - x) or not c.mute(x, y):
+                    continue
+                x, y = (x, y - over) if abs(new[i][0] - x) > 1e-3 or inside(k, [(new[i][0], x)]) > 0 else (x + over, y)
+                new = S.add(k, [(x, y)])
+                if max(b - a for a, b in new) > max(HARD, max(b - a for a, b in k)) + 1e-6:
+                    continue
+            if kind == "fill_more" and inside(new, mine) < OWN_LEAST * S.total(new):
+                continue
+            k = new
+            n += 1
+            notes[kind] += y - x
+            if kind == "fill_4th":
+                taken -= y - x
+            length = S.total(k)
+        if not n or length >= lmin:
+            break
+    return k, {a: round(b, 2) for a, b in notes.items()}
+
+
 # ------------------------------------------------------------------------------------------------ the whole way
 @dataclass
 class Version:
@@ -781,7 +878,10 @@ def one(c: Clip, own: Sequence[Span], lmin: float, lmax: float) -> Version:
     k, n6 = fit(c, k, lmin, lmax, own_)
     k = whole_lines(c, k)
     k, t3 = too_long(c, mend(k))
-    v = Version(k, own_, S.sub(gone, k), before, dict(n1, **n6, long1=t1["long"], micro1=t1["micro"], cuts1=t1["cuts"],
+    k, n7 = fill(c, k, own_, gone, f["of"], lmin)
+    k = mend(whole_lines(c, k))
+    f = dict(f, taken=round(S.total(S.sub(gone, k)), 2))
+    v = Version(k, own_, S.sub(gone, k), before, dict(n1, **n6, **n7, long1=t1["long"], micro1=t1["micro"], cuts1=t1["cuts"],
                                               long2=t2["long"] + t3["long"], micro2=t2["micro"] + t3["micro"], cuts2=t2["cuts"] + t3["cuts"], fourth=f))
     v.notes.update(rules(c, v, lmin, lmax))
     v.score = score(c, v, lmin, lmax)
@@ -806,8 +906,9 @@ def lost_words(c: Clip, k: Sequence[Span], i: int) -> int:
     spare = [sp for sp, _v in spare_words(c, s.w0, s.w1)]
     n = 0
     for w in c.words[s.w0:s.w1]:
-        d = w.b - w.a
-        if inside(k, [(w.a, w.b)]) < d - max(MICRO + 0.01, 0.3 * d) and not any(x - 0.02 <= w.a and w.b <= y + 0.02 for x, y in spare):
+        heard = c.heard(w)                                # (its written time often runs on over a pause: losing quiet loses nothing)
+        d = S.total(heard)
+        if d > 0.04 and inside(k, heard) < d - max(MICRO + 0.01, 0.3 * d) and not any(x - 0.02 <= w.a and w.b <= y + 0.02 for x, y in spare):
             n += 1
     return n
 
@@ -832,6 +933,24 @@ def rules(c: Clip, v: Version, lmin: float, lmax: float) -> Dict[str, Any]:
             "short": bool(length < lmin - 0.5), "in_range": bool(lmin - 0.5 <= length <= lmax + 0.5)}
 
 
+def _m(t: float) -> str:
+    return f"{int(round(t)) // 60}:{int(round(t)) % 60:02d}"
+
+
+def filled(v: Version) -> str:
+    """What was done to reach the length, in plain words ('' when nothing)."""
+    n = v.notes
+    parts = [f"{n[k]:.0f} s {t}" for k, t in (("fill_own", "more of its own sections"), ("fill_more", "from pieces made a little longer"),
+                                              ("fill_4th", "of the 4th seconds back")) if n.get(k, 0) >= 0.5]
+    return ", ".join(parts)
+
+
+def expect(clip: float, lmin: float, lmax: float) -> Tuple[float, float]:
+    """About how long the short of a clip this long will be: (from, to), before anything is looked at."""
+    low = min(lmin, 0.36 * clip)
+    return low, max(low, min(lmax, TIGHT * clip))
+
+
 def issues(c: Clip, v: Version, lmin: float, lmax: float) -> List[str]:
     """What is still to look at, in plain words (empty: nothing)."""
     n = v.notes
@@ -843,8 +962,7 @@ def issues(c: Clip, v: Version, lmin: float, lmax: float) -> List[str]:
     if n["own"] < 0.6:
         out.append(f"only {round(100 * n['own'])} % from its own sections")
     if n["short"]:
-        need = lmin * (c.b - c.a) / max(1.0, n["length"])
-        out.append(f"{int(n['length'] // 60)}:{int(n['length'] % 60):02d} long, shorter than you asked: the clip has no more to give (about {int(need // 60)}:{int(need % 60):02d} of clip is needed)")
+        out.append(f"{_m(n['length'])} long, shorter than the {_m(lmin)} you asked: a {_m(c.b - c.a)} clip has no more to give while it stays tight")
     for i, s in enumerate(c.says):
         if s.pair > i and c.sent(v.kept, i)[0] > 0.1 and c.sent(v.kept, s.pair)[0] < 0.05:
             out.append("a question without its answer")

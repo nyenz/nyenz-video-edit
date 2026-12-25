@@ -47,7 +47,7 @@ from .. import clipsets as clip_mod
 STATIC_DIR = Path(__file__).parent / "static"
 JS, CSS = "application/javascript; charset=utf-8", "text/css; charset=utf-8"
 STATIC_FILES = {"ui.css": CSS, "ui.js": JS, "app.js": JS, "workshop.js": JS, "editor.js": JS, "steps.js": JS, "layers.js": JS, "frame.js": JS, "combine.js": JS,
-                "home.js": JS, "autofinal.js": JS, "logo.svg": "image/svg+xml", "logo.png": "image/png"}
+                "home.js": JS, "autofinal.js": JS, "storypage.js": JS, "logo.svg": "image/svg+xml", "logo.png": "image/png"}
 _STATIC: Dict[str, Tuple[int, bytes, bytes, str]] = {}          # name -> (mtime, body, gzipped body, etag)
 _STATIC_REF = re.compile(r'(/static/([\w.]+))(?=")')
 
@@ -2277,6 +2277,10 @@ class Handler(BaseHTTPRequestHandler):
                 if self._guard() is None:
                     return
                 self._json({"pattern": self.state.cut_pattern()})
+            elif re.fullmatch(r"/api/auto/[0-9a-f]{12}/story", path):
+                if self._guard() is None:
+                    return
+                self._json(self.state.auto.story(path.split("/")[3]))
             elif path == "/api/auto/final/defaults":
                 if self._guard() is None:
                     return
@@ -2562,7 +2566,7 @@ class Handler(BaseHTTPRequestHandler):
                 data = self._read_json()
                 if data is None:
                     return
-                self._json({"run": self.state.auto.choose(path.split("/")[3], data.get("choices"), bool(data.get("decide")))})
+                self._json({"run": self.state.auto.choose(path.split("/")[3], data.get("choices"), bool(data.get("decide")), data.get("plan"))})
             elif re.fullmatch(r"/api/auto/[0-9a-f]{12}/identify", path):
                 data = self._read_json()
                 if data is None:
@@ -2575,6 +2579,8 @@ class Handler(BaseHTTPRequestHandler):
                 rid, act = path.split("/")[3], path.split("/")[4]
                 if act in ("delete", "restore", "purge"):
                     self._json({act: getattr(self.state.auto, act)(rid)})
+                elif act == "again":
+                    self._json({"run": self.state.auto.again(rid, data.get("plan"))})
                 else:
                     self._json({"run": getattr(self.state.auto, act)(rid)})
             elif re.fullmatch(rf"/api/clipsets/{clip_mod.CLIPSET_ID}/(rename|trash|restore|make|free)", path):
