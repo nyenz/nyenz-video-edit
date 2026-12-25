@@ -273,6 +273,214 @@ def skim(x: Dict[str, Any], cancel: threading.Event, tick: Tick) -> Dict[str, Li
             for i in range(int(a / HOP), min(n, int(b / HOP) + 1)):
                 for g, key in names.items():
                     out[key][i] = res["groups"][g]
+        if found:                                                        # the pictures' numbers: the plot is lined up with them
+            x["glance"] = (list(times[:len(found)]), [r["vec"] for r in found], [r["groups"].get("text", 0.0) for r in found])
     if cancel.is_set():
         raise EditForgeError("Stopped.", "")
     return out
+
+
+# ------------------------------------------------------------------------------------------------ the story
+def know(d: Dict[str, Any], kind: Dict[str, Any], cache: Path, cancel: threading.Event, tick: Tick) -> Any:
+    """Read up on the movie in several free places (analysis/knowledge.py), or None when nobody knows which movie it is."""
+    from .analysis import knowledge as K
+    if kind.get("how") == "wikipedia" and kind.get("page"):
+        return K.find(page=str(kind["page"]), cache=cache, tick=tick, cancel=cancel)
+    if kind.get("how") == "tvmaze" and kind.get("page"):
+        return K.find(title=str(kind.get("series") or kind["page"]), episode=tuple(kind["episode"]) if kind.get("episode") else None, cache=cache, tick=tick, cancel=cancel)
+    return None
+
+
+def series(names: Sequence[str]) -> Optional[Dict[str, Any]]:
+    """A file called 'Show.S02E05...' is an episode: {'page', 'series', 'episode'}."""
+    from .analysis import knowledge as K
+    for n in names:
+        title, ep = K.episode_of(n)
+        if title and ep:
+            return {"how": "tvmaze", "page": f"{title} S{ep[0]:02d}E{ep[1]:02d}", "series": title, "episode": list(ep), "line": ""}
+    return None
+
+
+def glance(path: str, duration: float, keep: Path, cancel: threading.Event, tick: Tick) -> Any:
+    """The whole film's pictures as numbers (times, vectors, how much each is a title card): read once per film, then kept."""
+    import numpy as np
+    from .analysis import onscreen as O, scan
+    try:
+        with np.load(keep) as z:
+            return list(z["t"]), list(z["v"].astype(np.float32)), list(z["x"])
+    except (OSError, ValueError, KeyError):
+        pass
+    if not O.available():
+        return None
+    pics: List[Any] = []
+    times: List[float] = []
+    found: List[Dict[str, Any]] = []
+
+    def on(t: float, pic: Any) -> None:
+        pics.append(pic.copy())
+        times.append(t)
+        if len(pics) >= 16:
+            found.extend(O.judge(pics))
+            pics.clear()
+    scan.skim(path, duration, every=max(3.0, duration / 1200.0), cancel=cancel, progress=tick, on=on)
+    if pics:
+        found.extend(O.judge(pics))
+    if cancel.is_set() or not found:
+        return None
+    got = (times[:len(found)], [r["vec"] for r in found], [float(r["groups"].get("text", 0.0)) for r in found])
+    save_glance(got, keep)
+    return got
+
+
+def save_glance(got: Any, keep: Path) -> None:
+    import numpy as np
+    try:
+        keep.parent.mkdir(parents=True, exist_ok=True)
+        tmp = keep.with_suffix(".tmp.npz")
+        np.savez_compressed(tmp, t=np.asarray(got[0], np.float32), v=np.stack(got[1]).astype(np.float16), x=np.asarray(got[2], np.float32))
+        tmp.replace(keep)
+    except OSError:                                                       # a full disk: it is read again next time
+        pass
+
+
+def face_pics(q: Dict[str, Any]) -> None:
+    """A small picture of everyone in the plan, out of the clip (so you see who is meant)."""
+    import base64
+    cast, work = q.get("cast"), q.get("work")
+    if cast is None or work is None:
+        return
+    import cv2
+    for w in q["plan"].who:
+        looks = [f for f in cast.faces if f.person == w.face]
+        if w.face < 0 or not looks:
+            continue
+        f = max(looks, key=lambda f: f.box[2] * f.box[3])
+        cap = cv2.VideoCapture(str(work.path))
+        try:
+            cap.set(cv2.CAP_PROP_POS_MSEC, max(0.0, (f.t - work.offset) * 1000))
+            ok, pic = cap.read()
+        finally:
+            cap.release()
+        if not ok:
+            continue
+        H, W = pic.shape[:2]
+        side = max(f.box[2] * W, f.box[3] * H) * 1.5
+        cx, cy = (f.box[0] + f.box[2] / 2) * W, (f.box[1] + f.box[3] / 2) * H
+        side = min(side, W, H)
+        x, y = int(max(0, min(W - side, cx - side / 2))), int(max(0, min(H - side, cy - side / 2)))
+        ok, jpg = cv2.imencode(".jpg", cv2.resize(pic[y:y + int(side), x:x + int(side)], (72, 72), interpolation=cv2.INTER_AREA), [cv2.IMWRITE_JPEG_QUALITY, 80])
+        if ok:
+            w.pic = "data:image/jpeg;base64," + base64.b64encode(jpg.tobytes()).decode()
+
+
+def line_up(movie: Any, x: Dict[str, Any]) -> Optional[List[Tuple[float, float]]]:
+    """When every sentence of the plot is shown in the film (start, end), from the glance at the whole film; None when unknown."""
+    from .analysis import storyplan
+    g = x.get("glance")
+    return storyplan.line_up(movie, g[0], g[1], g[2], x["info"].duration) if g and movie is not None else None
+
+
+def plan(q: Dict[str, Any], movie: Any, cancel: threading.Event, tick: Tick) -> None:
+    """The clip's story plan (analysis/storyplan.py), and what it changes: who counts, which lines carry the story, which
+    shots show what the plot is about."""
+    from .analysis import storyplan as P
+    r = q["reading"]
+    from .analysis import knowledge as K
+    q["plan"], q["plan_tables"] = P.make(movie or K.Movie(""), q.get("lines") or [], r.shots, q.get("cast"), q.get("plot_at"), q.get("film_share"), cancel, tick)
+    try:
+        face_pics(q)
+    except Exception:  # noqa: BLE001 - the plan is as good without the little pictures
+        pass
+    use_plan(q)
+
+
+def use_plan(q: Dict[str, Any]) -> None:
+    """The plan (with your changes) worked into the clip's reading."""
+    from .analysis import meaning as M, story as S
+    from .automation import understand
+    p = q["plan"]
+    cast = q.get("cast")
+    if cast is not None:
+        cast.names = {w.face: w.name for w in p.who if w.face >= 0 and w.how != "seen"}
+        top = max([w.told for w in p.who if w.main] or [1.0])
+        cast.told = {w.face: (min(1.0, 0.6 + 0.4 * w.told / top) if w.main else 0.25) for w in p.who if w.face >= 0}
+    if p.passage and not p.guess and len(q.get("lines") or []) >= 2:         # a line that is about THIS part of the story carries it
+        got = M.weigh([l.text for l in q["lines"]], " ".join([p.before] + p.passage + [p.after]))
+        q["worth"] = got or q.get("worth")
+    if q.get("worth"):
+        q["worth"] = list(q["worth"])
+        for i, l in enumerate(q["lines"]):
+            if any(k.on and k.famous and min(k.span[1], l.end) - max(k.span[0], l.start) > 0.5 * (l.end - l.start) for k in p.lines):
+                q["worth"][i] = 1.0
+    r = q["reading"] = understand(q, q.get("names") or ())
+    for m in p.moments:
+        if not m.on:
+            continue
+        v = min(1.0, 0.35 + 0.2 * (m.score - 1.7) + 0.15 * (m.places - 1))
+        for sh in r.shots:
+            if min(sh.span[1], m.span[1]) - max(sh.span[0], m.span[0]) > 0.5 * min(sh.span[1] - sh.span[0], m.span[1] - m.span[0]):
+                if v > sh.key:
+                    sh.key, sh.key_text = round(v, 3), m.text
+    S.rate(r)
+
+
+MUST_SHARE = 0.25            # of the short's length: what the plan alone may lock in (the rest is for the pattern to choose)
+
+
+def must_stay(q: Dict[str, Any], lmax: float) -> List[Tuple[float, float]]:
+    """The lines people remember, then the clearest moments of the plot (the middle of a long shot): they are never cut away."""
+    from .analysis import story as S
+    p = q.get("plan")
+    if p is None:
+        return []
+    want = [k.span for k in p.lines if k.famous and k.on]
+    for m in sorted((m for m in p.moments if m.on and (m.score >= 2.4 or m.places > 1)), key=lambda m: -m.score):
+        a, b = m.span
+        if b - a > 2.4 and not m.heard:
+            a, b = (a + b) / 2 - 1.2, (a + b) / 2 + 1.2
+        want.append((a, b))
+    out: List[Tuple[float, float]] = []
+    for sp in want:
+        new = S.add(out, [sp]) if out else [sp]
+        if S.total(new) <= MUST_SHARE * lmax:
+            out = new
+    return out
+
+
+def plan_view(q: Dict[str, Any]) -> Dict[str, Any]:
+    """The plan for the page."""
+    from dataclasses import asdict
+    p = q["plan"]
+    d = asdict(p)
+    d["where"] = list(p.where)
+    d["file"] = q["item"]["file"]
+    d["at"] = [round(q["start"], 2), round(q["end"], 2)]
+    d["lines"] = [x for x in d["lines"] if x["famous"]]
+    return d
+
+
+def change_plan(q: Dict[str, Any], movie: Any, ch: Dict[str, Any]) -> bool:
+    """Your changes to a plan: {"who": {name: main?}, "moments": {number: on?}, "lines": {number: on?}, "from": plot sentence}."""
+    from .analysis import storyplan as P
+    p = q["plan"]
+    done = False
+    if isinstance(ch.get("from"), int) and movie is not None and 0 <= ch["from"] < len(movie.plot) and (ch["from"] != p.where[0] or p.guess):
+        size = max(2, p.where[1] - p.where[0] + 1) if p.where[0] >= 0 else 3
+        P.place(p, movie, (ch["from"], min(len(movie.plot) - 1, ch["from"] + size - 1)), q["plan_tables"], q["reading"].shots)
+        done = True
+    for key, on in (ch.get("moments") or {}).items():         # (of the place you chose, when you chose one)
+        if str(key).isdigit() and int(key) < len(p.moments):
+            p.moments[int(key)].on = bool(on)
+            done = True
+    if ch.get("moments") and p.guess:                         # you chose moments of it: the place is right
+        p.guess, p.note, done = False, "", True
+    famous = [k for k in p.lines if k.famous]
+    for key, on in (ch.get("lines") or {}).items():
+        if str(key).isdigit() and int(key) < len(famous):
+            famous[int(key)].on = bool(on)
+            done = True
+    for w in p.who:
+        if w.name in (ch.get("who") or {}):
+            w.main = bool(ch["who"][w.name])
+            done = True
+    return done

@@ -147,13 +147,14 @@ class Clip:
     """A clip's maps, made once and used by every try."""
 
     def __init__(self, r: S.Reading, banned: Sequence[Span] = (), protect: Sequence[Span] = (), pcm: Any = None, sr: int = 16000,
-                 voices: bool = False, air: Sequence[Span] = ()):
+                 voices: bool = False, air: Sequence[Span] = (), must: Sequence[Span] = ()):
         """``pcm``: the clip's sound from r.span[0] (the voices alone when ``voices``)."""
         import numpy as np
         self.r, self.span = r, r.span
         self.a, self.b = r.span
         self.n = int(math.ceil((self.b - self.a) / DT)) + 1
-        self.banned, self.protect = S.norm(banned), S.norm(protect)
+        self.must = S.sub(must, S.norm(banned)) if must else []         # what every version has: remembered lines, the plot's clearest moments
+        self.banned, self.protect = S.norm(banned), S.norm(list(protect) + self.must)
         self.says, self.words = says_of(r)
         self.env = envelope(pcm, sr) if pcm is not None and len(pcm) else None
         self.voices = voices
@@ -241,7 +242,7 @@ class Clip:
         worth = np.zeros(n, np.float64)
         for sh in r.shots:
             i0, i1 = self.ix(sh.span[0]), self.ix(sh.span[1])
-            worth[i0:i1] = 0.55 * sh.importance + 0.25 * sh.act
+            worth[i0:i1] = 0.55 * sh.importance + 0.25 * sh.act + 0.35 * sh.key
         for i in range(0, n, 25):                            # half a second at a time: how the clip was judged
             worth[i:i + 25] += 0.30 * min(1.2, max(0.0, r.score(float(at[i]), float(at[min(n - 1, i + 24)]) + DT)))
         for t, w in self.hits:
@@ -294,6 +295,15 @@ class Clip:
 
     def edge(self, t: float) -> float:
         return float(self.cost[self.ix(t)])
+
+    def heard(self, w: Any) -> List[Span]:
+        """The part of a word's written time where there is a voice."""
+        i = max(0, bisect.bisect_left(self.pauses, (w.a, 0.0)) - 1)
+        near = []
+        while i < len(self.pauses) and self.pauses[i][0] < w.b:
+            near.append(self.pauses[i])
+            i += 1
+        return S.sub([(w.a, w.b)], near) if near else [(w.a, w.b)]
 
     def mute(self, a: float, b: float) -> bool:
         """Is no word said in a..b?"""
@@ -366,6 +376,9 @@ def extend(c: Clip, own: Sequence[Span]) -> Tuple[List[Span], Dict[str, int], Li
             asks.append((-9.0, i, 0.0))
             continue
         share, need = got / whole, whole - got
+        if c.must and S.covered(c.must, (s.a, s.b)) > 0.5 * (s.b - s.a):      # everybody waits for this line: in, in every version
+            asks.append((9.0, i, need))
+            continue
         loved = 0.3 if S.covered(c.protect, (s.a, s.b)) > 0.5 * (s.b - s.a) else 0.0
         if share < 0.05 and s.weight + loved < 0.97:
             if got > 0:
@@ -382,7 +395,7 @@ def extend(c: Clip, own: Sequence[Span]) -> Tuple[List[Span], Dict[str, int], Li
             continue
         s = c.says[i]
         new = S.add(k, S.sub([around(c, s)], c.banned)) if good >= 0.42 else k
-        if good >= 0.42 and away(new) <= FAR * size:
+        if good >= 9.0 or (good >= 0.42 and away(new) <= FAR * size):
             k = new
             notes["finished"] += 1
             done.add(i)
@@ -401,6 +414,11 @@ def extend(c: Clip, own: Sequence[Span]) -> Tuple[List[Span], Dict[str, int], Li
             k = S.sub(k, [(max(lo, a - 0.05), min(hi, b + 0.05))])
             notes["left_out"] += 1
             done.add(i)
+    for a, b in c.must:                                  # a moment without words: its middle is seen
+        size_ = min(1.6, b - a)
+        want = ((a + b - size_) / 2, (a + b + size_) / 2)
+        if inside(k, [(a, b)]) < 0.5 * size_ and c.mute(*want):
+            k = S.add(k, S.sub([want], c.out))
     for t, w in c.hits:                                  # a hit half seen: the moment before and after it
         if inside(k, [(t - 0.15, t + 0.25)]) >= 0.1:
             want = (max(c.a, t - 0.35), min(c.b, t + 0.55))
@@ -888,8 +906,9 @@ def lost_words(c: Clip, k: Sequence[Span], i: int) -> int:
     spare = [sp for sp, _v in spare_words(c, s.w0, s.w1)]
     n = 0
     for w in c.words[s.w0:s.w1]:
-        d = w.b - w.a
-        if inside(k, [(w.a, w.b)]) < d - max(MICRO + 0.01, 0.3 * d) and not any(x - 0.02 <= w.a and w.b <= y + 0.02 for x, y in spare):
+        heard = c.heard(w)                                # (its written time often runs on over a pause: losing quiet loses nothing)
+        d = S.total(heard)
+        if d > 0.04 and inside(k, heard) < d - max(MICRO + 0.01, 0.3 * d) and not any(x - 0.02 <= w.a and w.b <= y + 0.02 for x, y in spare):
             n += 1
     return n
 

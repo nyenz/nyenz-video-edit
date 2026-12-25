@@ -3459,6 +3459,8 @@ function renderInspector() {
       (k, v) => onSound((p) => { if (k === "__all") for (const x of TONE_KEYS) delete p[x]; else if (v) p[k] = v; else delete p[k]; }), trackLocked("sound"), { nudge: true }),
     evenField(same(sel.map((p) => p.even || 0)), (v) => onSound((p) => { if (v) p.even = v; else delete p.even; }), trackLocked("sound")),
     fadeFields(same(sel.map((p) => p.fin || 0)), same(sel.map((p) => p.fout || 0)), (k, v) => onSound((p) => { if (v > 0) p[k] = v; else delete p[k]; }), trackLocked("sound"), ["Sound fade in", "Sound fade out"]));
+  const said = sel.length === 1 && S.mode === "edit" ? whyOf(S.proj.why, sel[0]) : null;       // an automation's version: why the app kept this piece
+  if (said) R.append(el("div", { class: "why-box" }, el("b", { class: "why-job j-" + said[2].replace(/\W/g, ""), text: said[2][0].toUpperCase() + said[2].slice(1) }), el("p", { text: said[3] })));
   if (sel.length === 1) basics.append(trimFields(sel[0]));
   if (S.mode === "edit") basics.append(nudgeBox(sel));
   basics.append(el("div", { class: "btns" },

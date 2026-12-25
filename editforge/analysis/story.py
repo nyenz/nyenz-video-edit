@@ -156,6 +156,9 @@ class Shot:
     face: str = ""          # the strongest feeling on a face ("angry", "fearful", ...), "" when none
     face_sure: float = 0.0
     again: bool = False     # the same picture was shown before in this clip
+    key: float = 0.0        # a moment the film's plot is about is shown here (0..1: how clearly)
+    key_text: str = ""      # ... which one
+    names: List[str] = field(default_factory=list)       # who is seen (when their faces are known)
 
 
 @dataclass
@@ -318,6 +321,7 @@ def read_clip(span: Span, cuts: Sequence[float], probs: Sequence[float], step: f
         if cast is not None:
             sh.main = round(cast.main(*sh.span), 3)
             sh.face, sh.face_sure = cast.feeling(*sh.span)
+            sh.names = cast.named(*sh.span)
     if any(sh.vec is not None for sh in r.shots):
         group_scenes(r)
     vad = sentences(probs, step, a, b)
@@ -517,6 +521,7 @@ def rate(r: Reading) -> None:
         felt = max(0.9 * sh.face_sure, min(1.0, hits), min(1.0, sh.action / ACTION_ON), min(1.0, sh.feeling / 0.3), 0.8 if sh.reaction else 0.0)
         if sh.seen:                                    # what is on screen: a fight, a kiss, crying
             felt = max(felt, min(1.0, (sh.seen.get("action", 0.0) + sh.seen.get("feeling", 0.0)) / 0.6))
+        felt = max(felt, sh.key)
         if sh.seen:                                    # loud music is not emotion: faces and what happens count more
             emotion = 0.20 * min(1.0, sh.loud) + 0.40 * close + 0.40 * felt
         else:
@@ -528,6 +533,8 @@ def rate(r: Reading) -> None:
         if sh.seen.get("empty", 0.0) >= 0.6:
             rhythm *= 0.5
         sh.importance = 0.0 if sh.dead else round((e_w * emotion + s_w * story + r_w * rhythm) / sum(MURCH), 4)
+        if sh.key and not sh.dead:                     # what the story is about, shown: among the best of the clip
+            sh.importance = round(min(1.0, max(sh.importance + 0.25 * sh.key, 0.55 + 0.35 * sh.key)), 4)
     r.places = []
     for scene in range(r.scenes):
         shots = [s for s in r.shots if s.scene == scene]
@@ -554,7 +561,13 @@ def rate(r: Reading) -> None:
             why.append(f"{hits} action hit{'s' if hits != 1 else ''}")
         if close:
             why.append("close-up" if close == 1 else f"{close} close-ups")
-        if any(s.main >= 0.5 for s in shots):
+        keys = [s.key_text for s in shots if s.key_text]
+        if keys:
+            why.insert(0, "key moment: " + keys[0])
+        known = list(dict.fromkeys(n for s in shots for n in s.names))
+        if known:
+            why.append(", ".join(known[:3]))
+        elif any(s.main >= 0.5 for s in shots):
             why.append("a main character")
         felt = [s.face for s in shots if s.face_sure >= 0.5 and s.face]
         if felt:
@@ -583,7 +596,7 @@ def rate(r: Reading) -> None:
         first = p.span[0] <= r.span[0] + 1e-3                                         # the clip's opening: shows the place
         if all(s.dead for s in r.shots if s.scene == p.index) and not touches:
             p.suggest, p.sure = "skip", True
-        elif (story or hits >= 2) and p.importance >= mid_hi:
+        elif (story or hits >= 2 or any(s.key >= 0.6 for s in r.shots if s.scene == p.index)) and p.importance >= mid_hi:
             p.suggest, p.sure = "must", p.importance >= hi
         elif p.importance < lo and not touches and not first:
             p.suggest, p.sure = "skip", False          # quiet: maybe a build-up; ask (when deciding alone, it stays)

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -123,6 +124,37 @@ def lookup(title: str, year: Optional[int], timeout: float = TIMEOUT) -> Optiona
     """Like from_wikipedia, but an error reaching Wikipedia is raised (so the caller can stop trying other names)."""
     if not title.strip():
         return None
+    try:
+        return _lookup(title, year, timeout)
+    except Exception as exc:  # noqa: BLE001 - the search is asked by the whole world and is often busy: the page itself nearly always answers
+        try:
+            found = by_address(title, year)
+        except Exception:  # noqa: BLE001
+            raise exc from None
+        if found is None and not isinstance(exc, urllib.error.HTTPError):
+            raise
+        return found
+
+
+def by_address(title: str, year: Optional[int]) -> Optional[Dict[str, Any]]:
+    """The film's page by the names Wikipedia gives film pages, without the search."""
+    from . import knowledge as K
+    name = " ".join(w if w.isupper() or (i and w.lower() in ("of", "the", "a", "an", "and", "in", "on", "to", "for", "at", "from")) else w[:1].upper() + w[1:]
+                    for i, w in enumerate(title.split()))
+    for page in ([f"{name} ({year} film)"] if year else []) + [f"{name} (film)", name]:
+        raw = K.raw_page(K.WIKI, page)
+        lead = K.sentences(K.plain(K.sections(raw).get("", ""))) if raw else []
+        if not lead or not re.search(r"\bfilm\b|\bmovie\b", lead[0], re.I):
+            continue
+        if year and str(year) not in lead[0] and not any(f"Category:{y} " in raw for y in (year - 1, year, year + 1)):
+            continue                                         # (first shown at a festival, a year before the cinemas: the same film)
+        kind = type_from_text(lead[0], re.findall(r"\[\[Category:([^\]|]+)", raw))
+        if kind:
+            return {"type": kind, "how": "wikipedia", "page": page, "line": lead[0][:220]}
+    return None
+
+
+def _lookup(title: str, year: Optional[int], timeout: float) -> Optional[Dict[str, Any]]:
     words = title.split()
     q = " ".join(words[:10]) + (f" {year}" if year else "") + " film"
     data = _get({"action": "query", "generator": "search", "gsrsearch": q, "gsrlimit": 5, "gsrnamespace": 0,

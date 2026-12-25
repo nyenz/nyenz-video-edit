@@ -527,6 +527,51 @@ def identify(d: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], List[str]]:
     return None, tried
 
 
+def clean_changes(raw: Any) -> Dict[str, Dict[str, Any]]:
+    """Your changes to the story plans: {number of the short: {"from": sentence, "who": {name: main?}, "moments": {n: on?}, "lines": {n: on?}}}."""
+    out: Dict[str, Dict[str, Any]] = {}
+    for k, v in (raw.items() if isinstance(raw, dict) else []):
+        if not re.fullmatch(r"[0-9]{1,2}", str(k)) or not isinstance(v, dict):
+            continue
+        one: Dict[str, Any] = {}
+        if isinstance(v.get("from"), int) and not isinstance(v.get("from"), bool) and 0 <= v["from"] < 1000:
+            one["from"] = v["from"]
+        for key in ("who", "moments", "lines"):
+            if isinstance(v.get(key), dict):
+                one[key] = {str(a)[:80]: bool(b) for a, b in list(v[key].items())[:60]}
+        if one:
+            out[str(k)] = one
+    return out
+
+
+def merge_changes(old: Any, new: Any) -> Dict[str, Dict[str, Any]]:
+    """Newer changes over older ones. Another place in the plot has other moments: the old ones' ticks do not count for them."""
+    out = clean_changes(old)
+    for k, v in clean_changes(new).items():
+        cur = out.setdefault(k, {})
+        if "from" in v and v["from"] != cur.get("from"):
+            cur.pop("moments", None)
+        for key, val in v.items():
+            cur[key] = dict(cur.get(key) or {}, **val) if isinstance(val, dict) else val
+    return out
+
+
+def story_line(d: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The story plan in numbers, for the closed fold on the card."""
+    k, plans = d.get("know"), d.get("plans") or []
+    if not k and not any(plans):
+        return None
+    places = (k or {}).get("places") or []
+    return {"known": bool(k and (k.get("plot") or k.get("people"))), "read": sum(1 for p in places if p.get("ok")), "missed": sum(1 for p in places if not p.get("ok")),
+            "planned": bool(plans), "keep": sum(sum(1 for m in p["moments"] if m["on"]) + sum(1 for x in p["lines"] if x["on"]) for p in plans if p)}
+
+
+def know_view(m: Any) -> Dict[str, Any]:
+    """What was read about the movie, for the page."""
+    return {"title": m.title, "line": m.line[:240], "plot_from": m.plot_from, "plot": [s[:400] for s in m.plot[:120]], "quotes": len(m.quotes),
+            "places": m.places, "people": [{"name": p.name, "actor": p.actor, "places": len(p.places)} for p in m.main()[:8]]}
+
+
 # ------------------------------------------------------------------------------------------------ the runs
 def cuts_mark(proj: Dict[str, Any]) -> str:
     """A short mark of a version's cuts: another mark, other cuts."""
@@ -562,13 +607,13 @@ def clean_settings(raw: Any) -> Dict[str, Any]:
 _COMMON = (("voices", "Separate the voices", 0.9), ("words", "Read what is said", 0.08), ("meaning", "Weigh what is said", 0.01),
            ("people", "Find the people", 0.055), ("who", "Who is who, and their faces", 0.05), ("hear", "Hear what happens", 0.006),
            ("speakers", "Who is talking", 0.18), ("moves", "See what moves", 0.025), ("onscreen", "See what is on screen", 0.035),
-           ("understand", "Understand the scenes", 0.003), ("review", "Your choices", 0.002), ("edit", "Odd / Even, from the best starting point", 0.015),
+           ("understand", "Understand the scenes", 0.003), ("plan", "The story plan", 0.02), ("review", "Your choices", 0.002), ("edit", "Odd / Even, from the best starting point", 0.015),
            ("extend", "Extend only where needed", 0.0005), ("long1", "Too long, check 1", 0.0005), ("thin", "Joined again: every 4th second out", 0.0005),
            ("long2", "Too long, check 2", 0.0005), ("length", "Fit the length", 0.0005), ("check", "Check the rules", 0.002))
 STEPS = {
-    "movie": (("listen", "Listen to the movie", 0.06), ("type", "Recognise the movie", 0.01), ("skim", "See the whole movie at a glance", 0.11),
+    "movie": (("listen", "Listen to the movie", 0.06), ("type", "Recognise the movie", 0.01), ("know", "Read up on the movie", 0.01), ("skim", "See the whole movie at a glance", 0.11),
               ("scenes", "Find the scenes in the best parts", 0.28)) + _COMMON,
-    "clips": (("listen", "Listen to your clips", 0.01), ("type", "Recognise the movie", 0.01),
+    "clips": (("listen", "Listen to your clips", 0.01), ("type", "Recognise the movie", 0.01), ("know", "Read up on the movie", 0.01),
               ("scenes", "Find the scenes", 0.35)) + _COMMON,
 }
 
@@ -707,13 +752,14 @@ class Runs:
                 rec["edited"] = bool(rec.get("cuts") and now_ and cuts_mark(now_) != rec["cuts"])
                 rec.pop("trace", None)
                 finals[vid] = dict(rec, overall=round(ff, 4), eta=None if fe is None else round(fe))
-            out.append(dict(d, finals=finals, shorts=shorts, settings=clean_settings(d.get("settings")), overall=round(f, 4),
+            d = {k: v for k, v in d.items() if k not in ("know", "plans")}         # big: the page asks for them when you open the story plan
+            out.append(dict(d, story=story_line(self.load(d["id"])), finals=finals, shorts=shorts, settings=clean_settings(d.get("settings")), overall=round(f, 4),
                             eta=None if eta is None else round(eta), now=time.time(), trashed=float(d.get("trashed") or 0)))
         return out
 
     # -- actions
     def start(self, source: str, settings: Any, name: str = "", sources: Optional[Sequence[str]] = None,
-              hints: Optional[Sequence[str]] = None) -> Dict[str, Any]:
+              hints: Optional[Sequence[str]] = None, changes: Any = None) -> Dict[str, Any]:
         """A movie (``source``), or your own clips (``sources``: made clips or videos from your computer)."""
         st = self.state
         from .core.media import probe_media
@@ -751,18 +797,24 @@ class Runs:
              "sources": [c["file"] for c in clips], "clips": clips, "hints": [str(h)[:120] for h in (hints or []) if str(h or "").strip()][:10], "movie": movie, "duration": duration, "settings": cfg,
              "state": "waiting", "error": "", "created": time.time(), "ended": 0, "kind": None,
              "steps": [{"key": k, "name": n, "weight": w if k != "voices" or cfg.get("split") else 0.002, "state": "waiting", "progress": 0.0, "note": ""} for k, n, w in STEPS[cfg["mode"]]],
-             "shorts": []}
+             "shorts": [], "changes": clean_changes(changes)}
         self._write(d)
         self._cancel[rid] = threading.Event()
         threading.Thread(target=self._run, args=(rid,), name="editforge-auto", daemon=True).start()
         return d
 
-    def choose(self, rid: str, choices: Any, decide: bool = False) -> Dict[str, Any]:
+    def story(self, rid: str) -> Dict[str, Any]:
+        """What was read about the movie, and each short's story plan."""
+        d = self.load(rid)
+        return {"know": d.get("know"), "plans": d.get("plans") or []}
+
+    def choose(self, rid: str, choices: Any, decide: bool = False, plan: Any = None) -> Dict[str, Any]:
         """Your choices for the scenes shown (or 'decide for me': the app's suggestions). The run goes on."""
         d = self.load(rid)
         ev = self._review.get(rid)
         if d.get("state") != "review" or ev is None:
             raise EditForgeError("This automation is not waiting for your choices.", "")
+        self._review[rid + ":plan"] = {} if decide else clean_changes(plan)
         self._review[rid + ":choices"] = {} if decide or not isinstance(choices, dict) else {str(k)[:20]: str(v) for k, v in choices.items()}
         self._review.pop(rid, None)
         ev.set()
@@ -781,12 +833,14 @@ class Runs:
             d = self._update(rid, state="stopped", error="Stopped by you.", ended=time.time())
         return d
 
-    def again(self, rid: str) -> Dict[str, Any]:
+    def again(self, rid: str, plan: Any = None) -> Dict[str, Any]:
+        """The same movie and settings, as a new run. ``plan``: your changes to its story plan (those made before stay)."""
         d = self.load(rid)
         if d.get("state") in ("running", "waiting", "review"):
             raise EditForgeError("This one is still working.", "Wait for it, or press Stop.")
         name = d.get("name") if d.get("typed") or not d.get("sources") else ""
-        return self.start(d["source"], d.get("settings"), str(name or ""), d.get("sources") or None, d.get("hints") or None)
+        return self.start(d["source"], d.get("settings"), str(name or ""), d.get("sources") or None, d.get("hints") or None,
+                          merge_changes(d.get("changes"), clean_changes(plan)))
 
     SCENE_MOST = 90.0            # seconds of a scene that are made ready to watch
 
@@ -1015,7 +1069,22 @@ class Runs:
 
         # 2. the movie type: Wikipedia by its title, else a guess from the sound
         self._step(rid, "type", state="running", progress=0.1)
-        kind, tried = identify(d)
+        kind, tried = None, []
+        from . import autoread as R
+        from .analysis import knowledge
+        movie: Any = None
+        show = None if d.get("typed") else R.series([str(d.get("movie") or "")] + [str(c.get("name") or "") for c in d.get("clips") or []] + list(d.get("hints") or []))
+        if show:                                          # an episode: its own plot, not the series'
+            try:
+                movie = R.know(d, show, self.folder / "cache", cancel, lambda f: None)
+            except Exception:  # noqa: BLE001 - looked for as a film then
+                movie = None
+            if movie is not None and movie.known():
+                kind = dict(show, type=movietype.from_sound(all_speech, all_db)["type"])
+            else:
+                movie = None
+        if kind is None:
+            kind, tried = identify(d)
         if kind is None:
             kind = movietype.from_sound(all_speech, all_db)
             kind["tried"] = tried
@@ -1027,6 +1096,8 @@ class Runs:
             if cfg["mode"] == "clips" and not d.get("typed") and film:
                 self._update(rid, name=film[:60])
                 d["name"] = film[:60]
+        elif kind["how"] == "tvmaze":
+            note = f"{kind['page']}: an episode. Type from the sound: {label.lower()}."
         else:
             note = f"Not recognised. Type from the sound: {label.lower()}."
         self._update(rid, kind=kind)
@@ -1034,8 +1105,34 @@ class Runs:
         if cancel.is_set():
             raise EditForgeError("Stopped.", "")
 
+        # ... and read up on it, in several free places (each once per movie, then kept)
+        self._step(rid, "know", state="running")
+        why_not = ""
+        if movie is None:
+            try:
+                movie = R.know(d, kind, self.folder / "cache", cancel, self._ticker(rid, "know"))
+            except Exception as exc:  # noqa: BLE001 - said in the note; the clip alone is judged then
+                why_not = (getattr(exc, "message", None) or str(exc) or type(exc).__name__)[:140]
+        if cancel.is_set():
+            raise EditForgeError("Stopped.", "")
+        if movie is not None:
+            self._update(rid, know=know_view(movie))
+        good = [p for p in (movie.places if movie is not None else []) if p["ok"]]
+        bad_ = [p for p in (movie.places if movie is not None else []) if not p["ok"]]
+        if movie is not None and movie.known():
+            lead = [p.name or p.actor for p in movie.main()][:4]
+            note = (f"Read in {len(good)} place{'s' if len(good) != 1 else ''}: {', '.join(p['name'] for p in good)}. "
+                    + (f"Plot of {len(movie.plot)} sentences. " if movie.plot else "No plot found. ") + (f"Main characters: {', '.join(lead)}. " if lead else "")
+                    + (f"{len(movie.quotes)} lines people remember." if movie.quotes else "No list of famous lines."))
+        elif why_not:
+            note = f"This did not work ({why_not}): the clip itself is judged."
+        else:
+            note = "The movie is not known, so nothing could be read about it. It is judged by who is seen most, what is said and what happens."
+        if bad_:
+            note += " Not reached: " + "; ".join(f"{p['name']} ({p['note']})" if p.get("note") else p["name"] for p in bad_) + "."
+        self._step(rid, "know", state="done", progress=1.0, warn=bool(why_not or bad_), note=note.strip())
+
         # 3. scenes: the best parts of a movie (by what it shows, sounds like and says); every clip of your own
-        from . import autoread as R
         from .analysis import scan, transnet
         lmin, lmax = float(cfg["lmin"]), float(cfg["lmax"])
         picks: List[Dict[str, Any]] = []                  # {"item", "start", "end", "score", "feats", "cuts", "work"}
@@ -1047,6 +1144,8 @@ class Runs:
             why = ""
             try:
                 glance = R.skim(items[0], cancel, self._ticker(rid, "skim"))
+                if items[0].get("glance"):
+                    R.save_glance(items[0]["glance"], self._glance_file(items[0]["path"]))
             except Exception as exc:  # noqa: BLE001 - said in the note; the sound alone then
                 if cancel.is_set():
                     raise EditForgeError("Stopped.", "")
@@ -1142,7 +1241,11 @@ class Runs:
         kind = self.load(rid).get("kind") or {}
         names: List[str] = []
         plot = ""
-        if kind.get("how") == "wikipedia":
+        if movie is not None and movie.plot:
+            plot = " ".join(movie.plot)
+            names = list(dict.fromkeys([p.name for p in movie.main() if p.name] + words_mod.key_names(plot)))
+            self._update(rid, kind=dict(kind, names=names[:12]))
+        elif kind.get("how") == "wikipedia":
             plot = movietype.plot(kind.get("page") or "") or ""
             names = words_mod.key_names(plot)
             if names:
@@ -1157,6 +1260,7 @@ class Runs:
                 movie, parts, found = self._find_in_movies(x, d, cancel)
                 if found:
                     q["found"] = found
+            q["film"] = (movie, parts) if movie and parts else None
             tick(0.1)
             q["lines"], how = words_mod.get_lines(x["path"], q["start"], q["end"], movie=movie, parts=parts, cache_dir=self.folder / "cache",
                                                  whisper=R.whisper_for(q, cancel), fingerprint=st.fingerprint)
@@ -1243,14 +1347,56 @@ class Runs:
                         f"{tot.get('exchanges', 0)} questions answered, {tot.get('beats', 0)} hits, {tot.get('close', 0)} close-ups, "
                         f"{reacts} reactions, {tot.get('dead', 0)} dead shots, {round(air_s, 1)} s of dead air.")
 
+        # ... the story plan: where in the plot, who matters, the moments to keep (it changes what everything is worth)
+        def plan_it(q: Dict[str, Any], t: Callable[[float], None]) -> None:
+            q["names"] = names
+            if movie is not None and movie.plot:
+                if cfg["mode"] == "movie":
+                    if "lined" not in x_film:
+                        x_film["lined"] = R.line_up(movie, items[0])
+                    q["plot_at"] = storyplan.stands_at(x_film["lined"], q["start"], q["end"])
+                    q["film_share"] = (q["end"] - q["start"]) / max(1.0, items[0]["info"].duration)
+                elif q.get("film"):                       # a clip of a movie the app has: the whole movie is looked at once, then kept
+                    src, spans = q["film"]
+                    try:
+                        if src not in x_film:
+                            du = probe_media(src).duration
+                            got_ = R.glance(src, du, self._glance_file(src), cancel, lambda f: t(0.8 * f))
+                            x_film[src] = (R.line_up(movie, {"glance": got_, "info": probe_media(src)}) if got_ else None, du)
+                        lined, du = x_film[src]
+                        q["plot_at"] = storyplan.stands_at(lined, min(s_[0] for s_ in spans), max(s_[1] for s_ in spans))
+                        q["film_share"] = (q["end"] - q["start"]) / max(1.0, du)
+                    except Exception as exc:  # noqa: BLE001 - placed by its own words and pictures then
+                        x_film["why"] = str(exc)[:100]
+            R.plan(q, movie, cancel, lambda f: t(0.8 + 0.2 * f))
+            ch = (d.get("changes") or {}).get(str(picks.index(q) + 1))
+            if ch and R.change_plan(q, movie, ch):
+                R.use_plan(q)
+        from .analysis import storyplan
+        x_film: Dict[str, Any] = {}
+
+        def plan_note_() -> str:
+            made_ = [q["plan"] for q in picks if q.get("plan")]
+            if not made_:
+                return ""
+            sure_ = sum(1 for p in made_ if p.where[0] >= 0 and not p.guess)
+            mom = sum(1 for p in made_ for m in p.moments if m.on)
+            fam = sum(1 for p in made_ for k_ in p.lines if k_.famous)
+            who_ = list(dict.fromkeys(w.name for p in made_ for w in p.who if w.main))
+            return ((f"Placed in the plot: {sure_} of {len(made_)}. " if movie is not None and movie.plot else "No plot to place it in. ")
+                    + (f"{mom} moment{'s' if mom != 1 else ''} of the plot found in the picture. " if mom else "")
+                    + (f"{fam} remembered line{'s' if fam != 1 else ''} said. " if fam else "") + (f"Who matters: {', '.join(who_[:5])}." if who_ else "")).strip()
+        self._each(rid, "plan", picks, cancel, plan_it, plan_note_, "the scenes are judged without the plan.")
+        views = lambda: [R.plan_view(q) if q.get("plan") else None for q in picks]
+        self._update(rid, plans=views())
+
         # 7. your choices: the scenes the app is unsure of (or all, or none) are shown to you
         self._step(rid, "review", state="running")
-        rows = []
-        for k, q in enumerate(picks, 1):
-            for pl in q["reading"].places:
-                rows.append({"id": f"{k}-{pl.index}", "short": k, "file": q["item"]["file"], "start": round(pl.span[0], 3),
+        def rows_now() -> List[Dict[str, Any]]:
+            return [{"id": f"{k}-{pl.index}", "short": k, "file": q["item"]["file"], "start": round(pl.span[0], 3),
                              "end": round(pl.span[1], 3), "suggest": pl.suggest, "sure": pl.sure, "why": pl.why,
-                             "lines": pl.lines, "importance": pl.importance})
+                             "lines": pl.lines, "importance": pl.importance} for k, q in enumerate(picks, 1) for pl in q["reading"].places]
+        rows = rows_now()
         ask = cfg.get("ask", "unsure")
         unsure = [r_ for r_ in rows if not r_["sure"]]
         choices: Dict[str, str] = {r_["id"]: r_["suggest"] for r_ in rows}
@@ -1266,6 +1412,16 @@ class Runs:
                 if cancel.is_set():
                     raise EditForgeError("Stopped.", "")
             got = self._review.pop(rid + ":choices", None) or {}
+            changed = self._review.pop(rid + ":plan", None) or {}
+            moved_ = False
+            for k, q in enumerate(picks, 1):              # your changes to the story plan: what everything is worth is worked out again
+                if q.get("plan") and changed.get(str(k)) and R.change_plan(q, movie, changed[str(k)]):
+                    R.use_plan(q)
+                    moved_ = True
+            if moved_:
+                rows = rows_now()
+                choices = {r_["id"]: r_["suggest"] for r_ in rows}
+                self._update(rid, changes=merge_changes(d.get("changes"), changed), plans=views())
             for key, v in (got.items() if isinstance(got, dict) else []):
                 if key in choices and v in ("must", "keep", "skip"):
                     choices[key] = v
@@ -1311,7 +1467,7 @@ class Runs:
             if cancel.is_set():
                 raise EditForgeError("Stopped.", "")
             x, a, b = q["item"], q["start"], q["end"]
-            clip = method.Clip(q["reading"], q["banned"], q["protect"], *R.sound_of(q), air=q["reading"].air)
+            clip = method.Clip(q["reading"], q["banned"], q["protect"], *R.sound_of(q), air=q["reading"].air, must=R.must_stay(q, lmax))
             made, info_ = method.make(clip, lmin, lmax, cfg["versions"] == "both", cancel.is_set, lambda f, k=k: tick((k - 1 + f) / len(picks)))
             if cancel.is_set() or not made:
                 raise EditForgeError("Stopped.", "")
@@ -1320,6 +1476,7 @@ class Runs:
             if not made:                                  # every scene of it skipped: no empty short, the others go on
                 nothing.append(base)
                 continue
+            q["clip"] = clip
             proj = st.save_project(uuid.uuid4().hex[:12], {"name": base, "source": x["file"], "pieces": [{"start": a, "end": b}],
                                                            "settings": {}, "stage": "edit"})
             self._mark(proj["id"], rid)
@@ -1358,15 +1515,17 @@ class Runs:
             own = [{"start": round(a_, 4), "end": round(b_, 4)} for a_, b_ in v_.own]
             if len(pieces) > project_mod.MAX_PIECES or not any(not p["off"] for p in pieces):
                 raise EditForgeError(f"Nothing worth keeping was found in {w['base']}.", "Use a longer clip, or keep more scenes when the app asks.")
+            reasons = storyplan.why(q["reading"], [(p["start"], p["end"]) for p in pieces if not p["off"]], v_.own, q.get("plan"))
             v = st.save_project(uuid.uuid4().hex[:12], {
                 "name": f"{w['base']} - {w['label']}", "source": q["item"]["file"], "pieces": pieces, "settings": {}, "stage": "edit",
-                "parent": q["entry"]["clip"], "version": w["label"].lower(), "steps": [{"pieces": own, "rule": None}],
+                "parent": q["entry"]["clip"], "version": w["label"].lower(), "why": reasons, "steps": [{"pieces": own, "rule": None}],
                 "rule": {"interval": 0, "group": 1, "picks": [], "action": "", "hand": True, "scenes": True, "thin": True}})
             self._mark(v["id"], rid)
             q["entry"]["versions"].append(v["id"])
             length = round(project_mod.step_length(project_mod.clean_project(v, q["item"]["info"].duration)["pieces"]), 2)
             issues = method.issues(w["clip"], v_, lmin, lmax)
-            q["entry"]["notes"][w["label"].lower()] = dict(v_.notes, length=length, scenes=len([p for p in pieces if not p["off"]]), issues=issues)
+            q["entry"]["notes"][w["label"].lower()] = dict(v_.notes, length=length, scenes=len([p for p in pieces if not p["off"]]), issues=issues,
+                                                                filled=method.filled(v_), left=storyplan.left_out(q["reading"], v_.kept, q.get("plan")))
             w["issues"] = issues
             if w is work[-1] or work[n]["q"] is not q:
                 mine = {o["label"].lower(): o["made"].score for o in work if o["q"] is q}
@@ -1389,13 +1548,20 @@ class Runs:
             worth += sum(pl.span[1] - pl.span[0] for pl in r_.places if pl.suggest != "skip")
         n = max(1, len(picks))
         each = worth / n
+        from .analysis import method
         left = each * KEEP_SHARE
         if left > lmax:
             return f"About {mmss(each)} worth keeping per short; after Odd / Even and every 4th second about {mmss(left)}: the weakest parts go."
+        lo, hi = method.expect(each, lmin, lmax)
+        if hi < lmin:
+            return (f"About {mmss(each)} worth keeping per short: the short will be about {mmss(lo)} to {mmss(hi)}, not {mmss(lmin)}, to stay tight "
+                    f"({mmss(lmin)} needs about {mmss(lmin / method.TIGHT)} of good clip).")
         if left < lmin:
-            return (f"About {mmss(each)} worth keeping per short; after Odd / Even and every 4th second only about {mmss(left)}: the short will be shorter "
-                    f"than {mmss(lmin)} (that needs about {mmss(lmin / KEEP_SHARE)} of good clip).")
+            return (f"About {mmss(each)} worth keeping per short: the cuts leave about {mmss(left)}, so the best of what was left out comes back in until {mmss(lmin)}.")
         return f"About {mmss(each)} worth keeping per short; about {mmss(left)} after the cuts: inside the range."
+
+    def _glance_file(self, path: str) -> Path:
+        return self.folder / "cache" / f"glance-{self.state.fingerprint(path)}.npz"
 
     def _fp_index(self, path: str, cancel: Optional[threading.Event] = None) -> Any:
         from .analysis import fingerprint
